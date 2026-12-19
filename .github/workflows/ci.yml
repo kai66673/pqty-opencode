@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gates:
+    name: tests / lint / types (py ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # lower bound of requires-python, and the newest version we test against
+        python: ["3.10", "3.13"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libs for PySide6
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # dev tools come from the `dev` group and run via `uvx` against the
+      # tool pins; only runtime deps go into the project venv
+      - name: Install runtime dependencies
+        run: uv sync --no-dev --python ${{ matrix.python }}
+      - run: uvx ruff@0.17.7 check .
+      - run: uvx ruff@0.17.7 format --check .
+      - run: uvx basedpyright@1.40.2
+      # no marker filter: the whole 101-test suite is hermetic (fake clients,
+      # offscreen Qt); pytest-randomly shuffles order. The seed is an integer
+      # derived from the run, so a failure is reproducible locally:
+      #   uv run pytest --randomly-seed=<run_id * 10 + run_attempt>
+      - name: Pick test-order seed
+        id: seed
+        run: echo "value=$(( ${{ github.run_id }} * 10 + ${{ github.run_attempt }} ))" >> "$GITHUB_OUTPUT"
+      - run: uv run --with pytest-randomly pytest -q --tb=short
+              --randomly-seed=${{ steps.seed.outputs.value }}

@@ -64,11 +64,17 @@ uv run opencode-chat --managed             # поднять свой `opencode s
 ## Тесты, линтинг, типы
 
 ```bash
-uv run pytest              # 101 юнит- + offscreen GUI/E2E-тестов (сервер не нужен)
+uv run pytest              # 101 юнит- + offscreen GUI/E2E-тестов (сервер не нужен);
+                           # порядок случайный (pytest-randomly), локально воспроизводится:
+                           # --randomly-seed=last (уже в addopts)
 uv run ruff check .        # линтер (конфиг в pyproject.toml)
 uv run ruff format .       # форматтер (единый стиль)
 uv run basedpyright        # типы (basedpyright, recommended)
 ```
+
+Все гейты прогоняются в CI (GitHub Actions, `.github/workflows/ci.yml`) на
+Python 3.10 и 3.13, headless-Qt (`QT_QPA_PLATFORM=offscreen`). Изменения —
+в [CHANGELOG.md](CHANGELOG.md).
 
 ## Быстрый старт (как библиотеки)
 

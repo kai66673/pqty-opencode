@@ -1,0 +1,48 @@
+# Changelog
+
+Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
+версии — [Semantic Versioning](https://semver.org/lang/ru/).
+
+## [Unreleased]
+
+План следующих версий — в [ROADMAP.md](ROADMAP.md).
+
+## [0.1.0] - 2026-12-19
+
+Первый релиз: этапы 1–5 плана (PLAN.md) и демо-хост.
+
+### Added
+
+- **Сетевой слой (V2 API):** `server.py` (discovery shared-сервиса +
+  ManagedServer), `api.py` (REST-клиент на httpx), `sse.py` (SSEWorker на
+  QThread, авто-реконнект), `store.py` (`OpenCodeSessionStore`: индексы,
+  анти-гонка истории/стрима, reconcile, permissions, агент-стейт).
+- **Маппер в карточки:** `cards.py` — Turn-группировка, BlockNode
+  (TEXT/REASONING/TOOL/DIFF/SUBAGENT/NOTICE), вложенность субагентов.
+- **GUI-слой:** `chat_model.py` (CardListModel + точечный dataChanged),
+  `chat_controller.py` (ревизии, collapse-оверрайды, дебаунс пересчёта),
+  `chat_delegate.py` (RecursiveCardDelegate: LRU-кэш QTextDocument,
+  hit-rect'ы, сворачивание, копирование, markdown/Pygments/DIFF, линки
+  путей с якорем на каждую визуальную строку), `chat_view.py` (ChatListView:
+  NoSelection, полное поглощение прессов делегатом, sticky scroll).
+- **Виджет целиком:** `OpenCodeChatWidget` — combo сессий, новая сессия,
+  индикатор стейта, Abort, ввод (Enter/Shift+Enter/Esc), permissions-плашка,
+  sticky-кнопка «↓ N», фоновая загрузка истории через QThreadPool.
+- **Контекст и click-to-open (Этап 5):** `context.py`
+  (`ChatContextProvider`/`build_attachments`), вложения `files[]` + полоса
+  чипов с toggle; сигнал `fileRequested(path, line)` для линков в TEXT/TOOL,
+  path-чипов TOOL/DIFF и чипов вложений.
+- **Демо-хост:** `chat_app.py` (entry point `opencode-chat`) — сайдбар
+  сессий, строка состояния (SSE/сервер), док «Файл» с подсветкой строки и
+  provider'ом из выделения вьюера.
+- **Тесты:** 101 тест (unit + offscreen GUI/E2E, полностью герметичные —
+  fake-клиенты, живой сервер не нужен).
+- **Инструменты:** `tools/audit_file_clicks.py` (аудит кликов по всем
+  якорям файло-линков на реальной истории) и `tools/scroll_probe.py`
+  (проба мёртвых зон и скролл-дельт внутри высоких карточек).
+- **Документация:** `docs/api-v2-notes.md` (находки по V2 API),
+  `docs/stage5-design.md` §9–§10 (дизайн и закрытые баги вью/хит-теста),
+  `PLAN.md`, `ROADMAP.md`.
+
+[Unreleased]: https://github.com/kai66673/pqty-opencode/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/kai66673/pqty-opencode/releases/tag/v0.1.0
