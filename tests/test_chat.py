@@ -372,12 +372,16 @@ def test_ctrl_end_home_jump_to_list_ends(qapp: QApplication) -> None:
     _key(rig, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
     assert bar.value() == bar.maximum(), "Ctrl+End must land on the true bottom"
     assert rig.view._pinned is True, "Ctrl+End must re-pin follow-bottom (like the button)"
+    last = rig.model.rowCount() - 1
+    assert rig.view.currentIndex().row() == last, "the formal current item must follow the jump"
     sel = rig.view.selectionModel()
     assert sel is None or not sel.isSelected(rig.model.index(1)), "no row selection"
     _key(rig, Qt.Key.Key_Home, Qt.KeyboardModifier.ControlModifier)
     assert bar.value() == 0 and rig.view._pinned is False, "Ctrl+Home unpins and reaches top"
+    assert rig.view.currentIndex().row() == 0
     _key(rig, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
     assert bar.value() == bar.maximum() and rig.view._pinned is True
+    assert rig.view.currentIndex().row() == last
 
 
 def test_home_end_align_the_anchor_card(qapp: QApplication) -> None:
@@ -394,6 +398,7 @@ def test_home_end_align_the_anchor_card(qapp: QApplication) -> None:
     _key(rig, Qt.Key.Key_Home)
     assert bar.value() == pre + vr.top(), "Home aligns the anchor card's top with the viewport"
     assert rig.view._pinned is False, "keyboard scroll-up must release the pin"
+    assert rig.view.currentIndex().row() == 1, "Home sets the current item to the anchor card"
     mid = bar.value()
     vr = rig.view.visualRect(tall)  # now aligned: top == 0
     end_target = mid + vr.bottom() + 1 - vp_h

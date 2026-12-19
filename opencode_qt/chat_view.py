@@ -157,8 +157,9 @@ class ChatListView(QListView):
         viewport (repeated Home/End then walks the card boundaries); the
         viewport center and bottom are fallbacks because a card edge sitting
         under the probe can hide it in the row spacing. currentIndex is
-        deliberately NOT consulted: presses are consumed and nav does not
-        move it, so it only carries a stale auto-set value from first load.
+        deliberately NOT used as the anchor: Qt keeps it scroll-driven and it
+        can point at a card far from the read position; the probes are
+        deterministic, and keyPressEvent re-syncs current afterwards.
         Probes live inside the card body (x + 24), not the horizontal margin."""
         vp = self.viewport().rect()
         for point in (
@@ -175,7 +176,14 @@ class ChatListView(QListView):
         """Home/End align the anchor card's top/bottom with the viewport;
         Ctrl+Home/Ctrl+End jump to the first/last card. Ctrl+End re-pins the
         follow-bottom mode (like the floating button); scrolling up releases
-        the pin (re-attained bottoms are re-pinned by _update_badge)."""
+        the pin (re-attained bottoms are re-pinned by _update_badge).
+
+        All four branches move QAbstractItemView.currentIndex: it is the
+        formal current item and native keys (arrows, PageUp/PageDown) key off
+        it. Left alone, Qt's own scroll-follow leaves it pointing at a stale
+        card (empirically row 0 after a Ctrl+End jump to the bottom). The
+        current move may itself scroll (EnsureVisible on oversized items), so
+        the precise edge alignment is re-applied right after it."""
         model = self.model()
         key = event.key()
         if model.rowCount() == 0 or key not in (Qt.Key.Key_Home, Qt.Key.Key_End):
@@ -185,8 +193,10 @@ class ChatListView(QListView):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             if key == Qt.Key.Key_Home:
                 self._set_pinned(False)
+                self.setCurrentIndex(model.index(0, 0))
                 bar.setValue(0)
             else:
+                self.setCurrentIndex(model.index(model.rowCount() - 1, 0))
                 self._jump_to_bottom()
             event.accept()
             return
@@ -194,7 +204,11 @@ class ChatListView(QListView):
         if row < 0:  # inter-card gap under the probes: consume, no movement
             event.accept()
             return
-        vr = self.visualRect(model.index(row, 0))
+        idx = model.index(row, 0)
+        self.setCurrentIndex(idx)
+        # EnsureVisible scroll from the current move may have shifted us:
+        # measure and re-aim after it
+        vr = self.visualRect(idx)
         value = bar.value()
         if key == Qt.Key.Key_Home:
             target = value + vr.top()
