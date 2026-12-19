@@ -1,6 +1,6 @@
 [project]
 name = "opencode-qt"
-version = "0.1.0"
+version = "0.1.1"
 description = "PySide6 widget for embedding an OpenCode agent (OpenCode V2 HTTP/SSE API)"
 readme = "README.md"
 requires-python = ">=3.10"

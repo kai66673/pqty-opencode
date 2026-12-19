@@ -7,6 +7,21 @@
 
 План следующих версий — в [ROADMAP.md](ROADMAP.md).
 
+## [0.1.1] - 2026-12-19
+
+Только инженерная гигиена, рантайм не менялся (изменены лишь конфигурация
+CI/репозитория и документация).
+
+### Added
+
+- CI (GitHub Actions): матрица Python 3.10/3.13, ruff + ruff format +
+  basedpyright + pytest (offscreen, случайный порядок тестов с воспроизводимым
+  seed'ом).
+- Release-workflow: по тегу `v*` — `uv build` (wheel+sdist) и выкладка
+  артефактов на GitHub Release.
+- `CHANGELOG.md` (первая опись — v0.1.0); pytest-randomly в dev-группе
+  (локально порядок воспроизводится: `--randomly-seed=last`).
+
 ## [0.1.0] - 2026-12-19
 
 Первый релиз: этапы 1–5 плана (PLAN.md) и демо-хост.
@@ -44,5 +59,6 @@
   `docs/stage5-design.md` §9–§10 (дизайн и закрытые баги вью/хит-теста),
   `PLAN.md`, `ROADMAP.md`.
 
-[Unreleased]: https://github.com/kai66673/pqty-opencode/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kai66673/pqty-opencode/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/kai66673/pqty-opencode/releases/tag/v0.1.1
 [0.1.0]: https://github.com/kai66673/pqty-opencode/releases/tag/v0.1.0
