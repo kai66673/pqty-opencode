@@ -772,42 +772,55 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         if self._small is None:
             return
         fsmall = QFontMetrics(self._small)
-        # ROADMAP B8: the leading role word ("user"/"assistant") becomes the
-        # role-colored bold badge - the head line is a fixed-height row with
-        # eliding, so the heavier weight is pure paint (head_rect comes from
-        # the layout and never moves)
+        # ROADMAP B8: the leading role word ("user"/"assistant") is a
+        # role-colored bold badge, the rest of the head (agent · model · cost)
+        # stays understated. The head line is a fixed-height row with eliding,
+        # so the heavier weight is pure paint (head_rect comes from the layout
+        # and never moves). NOTE: each glyph is painted exactly ONCE - the
+        # first pass draws only the badge (drawing the whole head text here
+        # doubled every non-bold word under its own bold ghost)
         head_font = QFont(self._small)
         head_font.setBold(True)
-        painter.setFont(head_font)
+        fbold = QFontMetrics(head_font)
+        sep = "  \u00b7  "
+        badge, _, rest = lay.head_text.partition(sep)
         col = RecursiveCardDelegate._card_accent(lay.role, option)
         col.setAlpha(220)
+        painter.setFont(head_font)
         painter.setPen(col)
-        text = fsmall.elidedText(lay.head_text, Qt.TextElideMode.ElideRight, lay.head_rect.width())
-        _ = painter.drawText(
-            lay.head_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text
+        badge_w = min(fbold.horizontalAdvance(badge), lay.head_rect.width())
+        badge_rect = QRect(
+            lay.head_rect.left(), lay.head_rect.top(), badge_w, lay.head_rect.height()
         )
-        # the rest of the head (agent · model · cost · time) in the old
-        # understated style: two draws, the second skips the role word
-        remainder = lay.head_text.split("  \u00b7  ", 1)
-        if len(remainder) == 2 and remainder[1]:
+        # NOTE: elidedText elides even when width == the text's own advance
+        # (strict inequality inside Qt) - only elide when it truly overflows
+        if fbold.horizontalAdvance(badge) <= lay.head_rect.width():
+            badge_txt = badge
+        else:
+            badge_txt = fbold.elidedText(badge, Qt.TextElideMode.ElideRight, badge_w)
+        _ = painter.drawText(
+            badge_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, badge_txt
+        )
+        if rest:
             painter.setFont(self._small)
             dim = self._c(option, "Text")
             dim.setAlpha(140)
             painter.setPen(dim)
-            # badge/separator widths must be measured with the BOLD metrics the
-            # badge was painted with, or the remainder overlaps the badge
-            fbold = QFontMetrics(head_font)
-            sep_w = fbold.horizontalAdvance("  \u00b7  ")
-            badge_w = fbold.horizontalAdvance(remainder[0])
             rest_rect = QRect(
-                lay.head_rect.left() + badge_w + sep_w,
+                lay.head_rect.left() + badge_w,
                 lay.head_rect.top(),
-                max(20, lay.head_rect.width() - badge_w - sep_w),
+                max(20, lay.head_rect.width() - badge_w),
                 lay.head_rect.height(),
             )
-            rest = fsmall.elidedText(remainder[1], Qt.TextElideMode.ElideRight, rest_rect.width())
+            rest_full = sep + rest
+            if fsmall.horizontalAdvance(rest_full) <= rest_rect.width():
+                rest_txt = rest_full
+            else:
+                rest_txt = fsmall.elidedText(
+                    rest_full, Qt.TextElideMode.ElideRight, rest_rect.width()
+                )
             _ = painter.drawText(
-                rest_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, rest
+                rest_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, rest_txt
             )
 
     def _paint_header(

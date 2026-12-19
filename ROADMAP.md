@@ -120,7 +120,9 @@
     «Установка и запуск» в README (`opencode-chat`, флаги).
 19. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
     = конец совпадения (документация обещает «cursor holding the range»);
-    `QTextLine.cursorToX` принимает позиции в масштабе layout, а не строки.
+    `QTextLine.cursorToX` принимает позиции в масштабе layout, а не строки;
+    `QFontMetrics.elidedText` схлопывает текст и при `width == advance`
+    («fits» по документации — строгого неравенства нет, см. stage5 §10.5).
 
 ## Приоритет ближайшего шага
 

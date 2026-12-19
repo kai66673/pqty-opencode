@@ -607,6 +607,43 @@ def test_accent_stripe_distinguishes_roles_in_pixels(rig: Rig) -> None:
     assert u != a, "the two roles sampled identically"
 
 
+def test_head_badge_painted_once_not_ghosted(rig: Rig) -> None:
+    """Regression (user report): the head was first painted fully bold, then
+    the tail again unbolded - doubling every non-badge glyph. Guard: the only
+    accent-colored (blue) ink on the user card's head line is the badge, so
+    its rightmost blue pixel must sit at the badge's bold advance, not at the
+    end of the dimmed tail."""
+    from PySide6.QtGui import QFont, QFontMetrics, QImage, QPainter
+
+    lay = rig.view.delegate.layout_for(rig.model.index(0), rig.option_for(0))
+    assert lay is not None and lay.role == "user"
+    img = QImage(720, 500, QImage.Format.Format_RGB32)
+    img.fill(rig.view.palette().color(rig.view.backgroundRole()))
+    painter = QPainter(img)
+    rig.view.delegate.paint(painter, rig.option_for(0), rig.model.index(0))
+    painter.end()
+
+    opt = rig.option_for(0)
+    assert rig.view.delegate._small is not None  # _ensure_fonts ran during painting
+    head_font = QFont(rig.view.delegate._small)
+    head_font.setBold(True)
+    badge_w = QFontMetrics(head_font).horizontalAdvance("user")
+    y0 = opt.rect.y() + lay.head_rect.top()
+    x_left = opt.rect.x() + lay.head_rect.left()
+    blues = [
+        x
+        for y in range(y0 + 1, y0 + lay.head_rect.height())
+        for x in range(x_left, x_left + lay.head_rect.width())
+        if (c := img.pixel(x, y)) and ((c & 0xFF) - ((c >> 16) & 0xFF)) > 40
+    ]
+    assert blues, "role badge was not painted in the accent color"
+    assert min(blues) <= x_left + 3, "badge must start at the head's left edge"
+    assert max(blues) - x_left <= badge_w + 6, (
+        f"accent ink extends past the badge (ghosted bold tail?): "
+        f"max={max(blues) - x_left}, badge={badge_w}"
+    )
+
+
 def test_dark_and_light_helper_variants() -> None:
     light = markdown_to_qthtml("```python\nx = 1\n```")
     dark = markdown_to_qthtml("```python\nx = 1\n```", dark=True)
