@@ -131,9 +131,9 @@ worker.stop()
 | `abort()` | прервать текущий ход агента |
 
 ```python
-widget = OpenCodeChatWidget(store)            # SSE-воркер уже подключён к store
+widget = OpenCodeChatWidget(store)  # SSE-воркер уже подключён к store
 widget.fileRequested.connect(my_editor.open)  # чат -> хост
 widget.agentStateChanged.connect(bar.set_busy)
-mid = widget.send_prompt("собери проект")     # хост -> чат
-widget.promptFinished.connect(on_done)        # итог отправки хосту
+mid = widget.send_prompt("собери проект")  # хост -> чат
+widget.promptFinished.connect(on_done)  # итог отправки хосту
 ```
