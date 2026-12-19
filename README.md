@@ -102,3 +102,38 @@ store.load_session("ses_...")
 print(render_cards(store.build_cards("ses_...", include_children=True)))
 worker.stop()
 ```
+
+## Публичный API чата (встраивание, обе стороны)
+
+`OpenCodeChatWidget(store)` — самодостаточная панель чата; взаимодействие с
+приложением-хостом идёт только через эти сигналы/методы (продвинутый сценарий
+демо-хоста `ChatDemoWindow` — живой пример их использования).
+
+**Чат → хост (сигналы)**
+
+| Сигнал | Смысл |
+|---|---|
+| `sessionChanged(session_id)` | хост переключил/создал сессию |
+| `fileRequested(path, line)` | клик по пути/линку в карточке — хост открывает файл (демо открывает свой док «Файл») |
+| `agentStateChanged(state)` | состояние агента текущей сессии (`idle` / `running` / `waiting-permission` — `AgentState.value`) |
+| `promptFinished(message_id, error)` | отправленный через виджет промпт завершён; `error == ""` — успех |
+
+**Хост → чат (методы)**
+
+| Метод | Смысл |
+|---|---|
+| `set_session(sid, background=True)` / `new_session()` | открыть/создать сессию |
+| `send_prompt(text, attachments=None) -> id \| None` | программная отправка; `None` во вложениях = текущие чипы, явный список — одноразовые вложения поверх них; возврат — стабильный id промпта (или `None`, если пусто/нет сессии) |
+| `send()` | отправка того, что в поле ввода |
+| `input_text()` / `set_input_text(text)` | прочитать/предзаполнить поле ввода |
+| `set_context_provider(provider, policy)` | тянуть контекст из редактора хоста (см. `ChatContextProvider`, `ContextPolicy`) |
+| `pending_attachments()` | что уйдёт в ближайшей отправке |
+| `abort()` | прервать текущий ход агента |
+
+```python
+widget = OpenCodeChatWidget(store)            # SSE-воркер уже подключён к store
+widget.fileRequested.connect(my_editor.open)  # чат -> хост
+widget.agentStateChanged.connect(bar.set_busy)
+mid = widget.send_prompt("собери проект")     # хост -> чат
+widget.promptFinished.connect(on_done)        # итог отправки хосту
+```

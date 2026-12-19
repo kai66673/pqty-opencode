@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import itertools
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
@@ -235,6 +236,12 @@ class OpenCodeChatWidget(QWidget):
     sessionChanged = Signal(str)
     #: a path/link inside a card was clicked: (absolute path, 1-based line or 0)
     fileRequested = Signal(str, int)
+    #: the agent state of the CURRENT session changed (AgentState value:
+    #: "idle" / "running" / "waiting-permission") - host-side gating UI
+    agentStateChanged = Signal(str)
+    #: a prompt submitted through this widget finished: (message_id, error;
+    #: error is "" on success). Lets a programmatic sender await outcomes
+    promptFinished = Signal(str, str)
 
     def __init__(
         self,
@@ -614,25 +621,46 @@ class OpenCodeChatWidget(QWidget):
             self._chips_off.add(key)
 
     # -- actions ------------------------------------------------------------------
-    def send(self) -> None:
-        text = self.input.toPlainText().strip()
+    def send_prompt(
+        self, text: str, attachments: Iterable[ContextAttachment] | None = None
+    ) -> str | None:
+        """Send a prompt programmatically (host -> chat half of the API).
+
+        ``attachments=None`` carries the current chip selection, exactly like
+        the send button; an explicit iterable overrides it (nothing is pushed
+        into the chip bar - per-send injection). Returns the stable client-side
+        prompt id, or ``None`` when rejected (empty text / no session open).
+        """
+        text = text.strip()
         if not text or self._sid is None:
-            return
+            return None
         mid = _new_prompt_id()
-        pending = self.pending_attachments()
+        pending = self.pending_attachments() if attachments is None else list(attachments)
         files: list[dict[str, object]] | None = (
             [a.to_prompt_file() for a in pending] if pending else None
         )
-        self.input.clear()
         task = _PromptTask(self._store, self._sid, text, mid, files)
         # bound slot receiver: _spawn queues the finished() signal onto the GUI
         # thread and keeps a reference until it fires (no GC race)
         self._spawn(task, self._on_prompt_sent)
+        return mid
+
+    def send(self) -> None:
+        if self.send_prompt(self.input.toPlainText()) is not None:
+            self.input.clear()
+
+    def input_text(self) -> str:
+        """What the user has typed (pre-fill/inspect from the host app)."""
+        return self.input.toPlainText()
+
+    def set_input_text(self, text: str) -> None:
+        self.input.setPlainText(text)
 
     @Slot(str, str, str)
-    def _on_prompt_sent(self, session_id: str, _message_id: str, error: str) -> None:
+    def _on_prompt_sent(self, session_id: str, message_id: str, error: str) -> None:
         if session_id != self._sid:
             return
+        self.promptFinished.emit(message_id, error)
         if error:
             self._show_error(f"send failed: {error}")
 
@@ -659,6 +687,7 @@ class OpenCodeChatWidget(QWidget):
         }
         self.state_label.setText(glyph.get(state, state))
         self.stop_btn.setEnabled(state != AgentState.IDLE.value)
+        self.agentStateChanged.emit(state)
 
     def _show_error(self, message: str) -> None:
         self.status_label.setText(message)

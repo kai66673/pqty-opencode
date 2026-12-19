@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from opencode_qt import (
+    ContextAttachment,
     ContextDiagnostic,
     ContextSelection,
     OpenCodeChatWidget,
@@ -133,6 +134,77 @@ def test_send_records_prompt_with_stable_id(wrig: WRig) -> None:
     assert sid == "ses_1" and text == "hello agent"
     assert str(kwargs["message_id"]).startswith("msg_q")
     assert wrig.widget.input.toPlainText() == ""
+
+
+# ---------------------------------------------------------------- public API (host <-> chat)
+def test_send_prompt_programmatic(wrig: WRig) -> None:
+    """host -> chat: send_prompt returns the stable id, carries it on the
+    wire, leaves the input box alone, and reports the outcome on signal."""
+    wrig.open()
+    wrig.widget.set_input_text("draft kept intact")
+    seen: list[tuple[str, str]] = []
+    _ = wrig.widget.promptFinished.connect(lambda mid, err: seen.append((mid, err)))
+    mid = wrig.widget.send_prompt("  from the host  ")
+    assert mid is not None and str(mid).startswith("msg_q")
+    assert wrig.wait_until(lambda: bool(wrig.client.prompts)), "client.prompt not called"
+    sid, text, kwargs = wrig.client.prompts[0]
+    assert sid == "ses_1" and text == "from the host"
+    assert kwargs["message_id"] == mid
+    assert wrig.widget.input_text() == "draft kept intact"  # untouched by programmatic send
+    assert wrig.wait_until(lambda: bool(seen)), "promptFinished not emitted"
+    assert seen[0] == (mid, "")
+
+
+def test_send_prompt_rejections(wrig: WRig) -> None:
+    # blank text is rejected (nothing queued)...
+    wrig.open()
+    assert wrig.widget.send_prompt("   ") is None
+    assert wrig.client.prompts == []
+    # ...as is any send without an open session
+    fresh = OpenCodeChatWidget(OpenCodeSessionStore(FakeClient(), directory="/proj"))
+    assert fresh.send_prompt("hello") is None
+    fresh.deleteLater()
+
+
+def test_send_prompt_with_explicit_attachments(wrig: WRig) -> None:
+    """Per-send injection: explicit attachments go on the wire but never
+    touch the chip pipeline (pending stays provider-driven)."""
+    wrig.open()
+    att = ContextAttachment(
+        uri="file:///proj/a.py?start=3&end=9",
+        name="a.py 3-9",
+        kind="selection",
+        path="/proj/a.py",
+        start_line=3,
+        end_line=9,
+    )
+    mid = wrig.widget.send_prompt("look here", attachments=[att])
+    assert mid is not None
+    assert wrig.wait_until(lambda: bool(wrig.client.prompts))
+    _sid, _text, kwargs = wrig.client.prompts[0]
+    assert kwargs["files"] == [{"uri": att.uri, "name": att.name}]
+    assert wrig.widget.pending_attachments() == []  # chips untouched
+
+
+def test_agent_state_signal_forwarded(wrig: WRig) -> None:
+    wrig.open()
+    states: list[str] = []
+    _ = wrig.widget.agentStateChanged.connect(states.append)
+    wrig.store.agentStateChanged.emit("ses_other", "running")  # filtered: other session
+    wrig.store.agentStateChanged.emit("ses_1", "running")
+    wrig.store.agentStateChanged.emit("ses_1", "idle")
+    assert states == ["running", "idle"]
+
+
+def test_prompt_finished_reports_error(wrig: WRig) -> None:
+    wrig.client.fail_prompt = True
+    wrig.open()
+    seen: list[tuple[str, str]] = []
+    _ = wrig.widget.promptFinished.connect(lambda mid, err: seen.append((mid, err)))
+    mid = wrig.widget.send_prompt("doomed")
+    assert mid is not None
+    assert wrig.wait_until(lambda: bool(seen)), "promptFinished not emitted"
+    assert seen[0][0] == mid and seen[0][1] != ""
 
 
 def _key(
