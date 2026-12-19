@@ -21,8 +21,9 @@
    (seed-в-ран-а). Маркеров `live` в наборе нет — все 101 тест герметичны
    (fake-клиенты). Локально py3.10 проверен (`uv run --python 3.10`).
 3. **Рели-hygiene:** версия в `pyproject.toml` (0.1.0), аннотированный тег
-   `v0.1.0`, `CHANGELOG.md` (Keep a Changelog) — есть. Осталось: `uv build`
-   артефакты и GitHub Release по тегу.
+   `v0.1.0`, `CHANGELOG.md` (Keep a Changelog), `uv build` (wheel+sdist —
+   собираются), `.github/workflows/release.yml` (по тегу `v*`: артефакты на
+   GitHub Release). Осталось: оформить сам GitHub Release (push тега).
 
 ## B. UX вью и ввода
 

@@ -1,5 +1,7 @@
 # opencode-qt
 
+[![CI](https://github.com/kai66673/pqty-opencode/actions/workflows/ci.yml/badge.svg)](https://github.com/kai66673/pqty-opencode/actions/workflows/ci.yml)
+
 PySide6-виджет для встраивания OpenCode-агента (V2 HTTP/SSE API) в PySide6-приложение.
 План этапов - в `PLAN.md`; фактические V2-эндпоинты и расхождения с планом - в
 `docs/api-v2-notes.md` (проверено на живом opencode v2.5.1).
