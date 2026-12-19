@@ -12,8 +12,12 @@ PySide6-виджет для встраивания OpenCode-агента (V2 HTT
 | 2. Маппер | `cards.py`: `build_cards()` - Turn-группировка, BlockNode (TEXT/REASONING/TOOL/DIFF/SUBAGENT/NOTICE), вложенность субагентов |
 | 4. Интерактив | `chat_widget.py`: `OpenCodeChatWidget` - combo сессий, новая сессия, индикатор стейта, Abort, ввод (Enter/Shift+Enter/Esc), permissions-плашка, sticky-scroll «↓ N», фоновый REST через QThreadPool |
 | 3. GUI-слой | `chat_model.py` (CardListModel+iter_blocks), `chat_controller.py` (ревизии, collapse, дебаунс, дифф-синхронизация), `chat_delegate.py` (LRU-кэш QTextDocument, hit-rects, копирование, markdown/Pygments/DIFF), `chat_view.py` (ChatListView + relayout) |
-| 4. UX | частично: API для панели сессий / permissions / abort готовы, GUI - todo |
+| 4b. Хост-GUI | `chat_app.py` (запуск: `opencode-chat`): сайдбар сессий, строка состояния (SSE/сервер), меню — демо-хост виджета |
 | 5. Интеграция | `context.py` (`ChatContextProvider`/`build_attachments`), вложения в send (`files[]`) + полоса чипов с toggle; click-to-open: `fileRequested(path, line)` (линки в TEXT/TOOL, path-чипы TOOL/DIFF, чипы вложений `📎` в USER-карточках); хост `chat_app.py`: док «Файл» (подсветка строки) + provider из выделения вьюера |
+
+Статус зафиксирован тегом `v0.1.0` (101 тест, ruff/format/basedpyright чистые).
+План доработок: [ROADMAP.md](ROADMAP.md); разбор геометрических граблей вью и
+хит-теста — [docs/stage5-design.md](docs/stage5-design.md) §9–§10.
 
 ## Установка (uv)
 
@@ -60,7 +64,7 @@ uv run opencode-chat --managed             # поднять свой `opencode s
 ## Тесты, линтинг, типы
 
 ```bash
-uv run pytest              # 47 юнит- + offscreen GUI/E2E-тестов
+uv run pytest              # 101 юнит- + offscreen GUI/E2E-тестов (сервер не нужен)
 uv run ruff check .        # линтер (конфиг в pyproject.toml)
 uv run ruff format .       # форматтер (единый стиль)
 uv run basedpyright        # типы (basedpyright, recommended)
