@@ -12,8 +12,8 @@ import os
 import sys
 from typing import Any
 
-from PySide6.QtCore import QEvent, QModelIndex, Qt, QTimer, Signal
-from PySide6.QtGui import QResizeEvent
+from PySide6.QtCore import QEvent, QModelIndex, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -150,6 +150,62 @@ class ChatListView(QListView):
             )
             self._down_btn.show()
             self._down_btn.raise_()
+
+    # -- keyboard navigation (ROADMAP B4) --------------------------------------
+    def _anchor_row(self) -> int:
+        """Card keyboard nav acts on the topmost card intersecting the
+        viewport (repeated Home/End then walks the card boundaries); the
+        viewport center and bottom are fallbacks because a card edge sitting
+        under the probe can hide it in the row spacing. currentIndex is
+        deliberately NOT consulted: presses are consumed and nav does not
+        move it, so it only carries a stale auto-set value from first load.
+        Probes live inside the card body (x + 24), not the horizontal margin."""
+        vp = self.viewport().rect()
+        for point in (
+            QPoint(vp.left() + 24, vp.top() + 4),
+            vp.center(),  # PySide6 stubs claim an alignment arg; runtime takes none
+            QPoint(vp.left() + 24, vp.bottom() - 4),
+        ):
+            row = self.indexAt(point).row()
+            if row >= 0:
+                return row
+        return -1
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """Home/End align the anchor card's top/bottom with the viewport;
+        Ctrl+Home/Ctrl+End jump to the first/last card. Ctrl+End re-pins the
+        follow-bottom mode (like the floating button); scrolling up releases
+        the pin (re-attained bottoms are re-pinned by _update_badge)."""
+        model = self.model()
+        key = event.key()
+        if model.rowCount() == 0 or key not in (Qt.Key.Key_Home, Qt.Key.Key_End):
+            super().keyPressEvent(event)
+            return
+        bar = self.verticalScrollBar()
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if key == Qt.Key.Key_Home:
+                self._set_pinned(False)
+                bar.setValue(0)
+            else:
+                self._jump_to_bottom()
+            event.accept()
+            return
+        row = self._anchor_row()
+        if row < 0:  # inter-card gap under the probes: consume, no movement
+            event.accept()
+            return
+        vr = self.visualRect(model.index(row, 0))
+        value = bar.value()
+        if key == Qt.Key.Key_Home:
+            target = value + vr.top()
+        else:
+            # align the card's bottom edge, but never scroll so far up that
+            # its top leaves the viewport (a fully visible short card simply
+            # re-aligns from its top)
+            target = value + max(vr.top(), vr.bottom() + 1 - self.viewport().height())
+        self._set_pinned(False)
+        bar.setValue(max(0, min(bar.maximum(), target)))
+        event.accept()
 
     # -- resize handling -----------------------------------------------------------
     def resizeEvent(self, event: QResizeEvent) -> None:

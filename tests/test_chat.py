@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fakes import CHILD_HISTORY, CHILD_SESSION, FakeClient, ev
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
-from PySide6.QtGui import QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QKeyEvent, QMouseEvent, QPainter, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -336,6 +336,69 @@ def test_click_in_tall_card_selects_and_jumps_nothing(qapp: QApplication) -> Non
     assert sel is None or not sel.hasSelection(), "rows must not be selectable at all"
     assert rig.view.currentIndex() == cur_before, "a body click must not move the current index"
     assert abs(bar.value() - before) <= 2, "a body click must not jump the scroll"
+
+
+# ---------------------------------------------------------- keyboard navigation (B4)
+KB_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_u1", "type": "user", "text": "hi", "time": {"created": 10}},
+    {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 20, "completed": 30},
+        "content": [{"type": "text", "text": "\n".join(f"line {i}" for i in range(300))}],
+    },
+    {"id": "msg_u2", "type": "user", "text": "thanks", "time": {"created": 40}},
+]
+
+
+def _key(
+    rig: Rig,
+    key: Qt.Key,
+    modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+) -> None:
+    ev = QKeyEvent(QEvent.Type.KeyPress, key, modifiers)
+    rig.view.keyPressEvent(ev)
+    rig.app.processEvents()
+    assert ev.isAccepted(), f"key {key} was not accepted"
+
+
+def test_ctrl_end_home_jump_to_list_ends(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=KB_HISTORY)
+    bar = rig.view.verticalScrollBar()
+    assert bar.maximum() > 0
+    _key(rig, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+    assert bar.value() == bar.maximum(), "Ctrl+End must land on the true bottom"
+    assert rig.view._pinned is True, "Ctrl+End must re-pin follow-bottom (like the button)"
+    sel = rig.view.selectionModel()
+    assert sel is None or not sel.isSelected(rig.model.index(1)), "no row selection"
+    _key(rig, Qt.Key.Key_Home, Qt.KeyboardModifier.ControlModifier)
+    assert bar.value() == 0 and rig.view._pinned is False, "Ctrl+Home unpins and reaches top"
+    _key(rig, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+    assert bar.value() == bar.maximum() and rig.view._pinned is True
+
+
+def test_home_end_align_the_anchor_card(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=KB_HISTORY)
+    bar = rig.view.verticalScrollBar()
+    tall = rig.model.index(1)
+    vp_h = rig.view.viewport().height()
+    # park inside the tall card: Ctrl+End aligns its bottom, but the trailing
+    # user card keeps the tall card's bottom above the viewport bottom
+    _key(rig, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+    vr = rig.view.visualRect(tall)
+    assert vr.height() > vp_h and vr.top() < 0 and vr.bottom() < vp_h
+    pre = bar.value()
+    _key(rig, Qt.Key.Key_Home)
+    assert bar.value() == pre + vr.top(), "Home aligns the anchor card's top with the viewport"
+    assert rig.view._pinned is False, "keyboard scroll-up must release the pin"
+    mid = bar.value()
+    vr = rig.view.visualRect(tall)  # now aligned: top == 0
+    end_target = mid + vr.bottom() + 1 - vp_h
+    _key(rig, Qt.Key.Key_End)
+    assert bar.value() == end_target, "End aligns the anchor card's bottom with the viewport"
 
 
 # ------------------------------------------------------------------ copy + hover
