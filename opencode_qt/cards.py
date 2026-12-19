@@ -1,0 +1,476 @@
+"""Turn grouping and part→block mapping (Этап 2).
+
+Pure data layer: consumes normalized message dicts (``MessageRecord.as_plain()``
+from :mod:`opencode_qt.store`, or raw API dicts auto-normalized on the fly) and
+produces a card tree that the GUI delegate (Этап 3) will paint:
+
+* user messages become simple one-text cards;
+* consecutive assistant messages of one turn merge into a single assistant card
+  whose blocks follow the streamed order;
+* ``text`` -> markdown TEXT block, ``reasoning`` -> REASONING block collapsed by
+  default, ``tool`` -> TOOL block with running/completed/error status and
+  auto-collapse for long output;
+* file tools (``edit``/``write``/``apply_patch``...) additionally get a DIFF
+  block when the tool input carries a unified diff, with changed-file refs for
+  click-to-open (Этап 5);
+* subagent child sessions are attached as SUBAGENT blocks with nested cards
+  (level 2+).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+FILE_TOOLS = {
+    "edit",
+    "write",
+    "apply_patch",
+    "multitask_edit",
+    "multiedit",
+    "notebook_edit",
+    "patch",
+}
+TASK_TOOLS = {"task", "subagent", "agent", "explore", "general"}
+#: tool output longer than this is collapsed by the mapper itself
+TOOL_COLLAPSE_CHARS = 1200
+#: plain text bodies longer than this start collapsed: a single QListView
+#: row taller than 32767 px (qint16 line height in the view's layout math)
+#: desynchronizes view rects from the delegate - clicks and highlights go
+#: haywire from that row downward, so huge text is folded by default
+TEXT_COLLAPSE_CHARS = 8000
+
+
+class BlockKind(str, Enum):
+    TEXT = "text"
+    REASONING = "reasoning"
+    TOOL = "tool"
+    DIFF = "diff"
+    SUBAGENT = "subagent"
+    NOTICE = "notice"
+    ATTACH = "attach"  # user-message attachment chip (Этап 5.4)
+
+
+@dataclass
+class BlockNode:
+    kind: BlockKind
+    title: str = ""
+    text: str = ""
+    language: str | None = None
+    status: str | None = None  # running|completed|error|streaming
+    collapsed: bool = False
+    clickable: bool = True  # delegate: header toggles collapse
+    children: list[BlockNode] = field(default_factory=list)
+    refs: dict[str, Any] = field(default_factory=dict)  # file paths, tool_id...
+
+    def plain(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind.value,
+            "title": self.title,
+            "text": self.text,
+            "status": self.status,
+            "collapsed": self.collapsed,
+            "refs": dict(self.refs),
+            "children": [c.plain() for c in self.children],
+        }
+
+
+@dataclass
+class MessageCard:
+    id: str
+    role: str  # 'user' | 'assistant' | 'system'
+    blocks: list[BlockNode] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
+    # ids of the underlying messages (assistant turns merge several)
+    message_ids: list[str] = field(default_factory=list)
+
+    def plain(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "role": self.role,
+            "meta": self.meta,
+            "message_ids": self.message_ids,
+            "blocks": [b.plain() for b in self.blocks],
+        }
+
+
+# ---------------------------------------------------------------- mapper API
+def build_cards(
+    messages: Iterable[dict[str, Any]],
+    *,
+    children_by_tool: dict[str, list[MessageCard]] | None = None,
+) -> list[MessageCard]:
+    """Group normalized messages into cards.
+
+    ``children_by_tool`` maps a parent tool-call id to pre-built child-session
+    cards (subagent sessions), producing nested SUBAGENT blocks.
+    """
+    cards: list[MessageCard] = []
+    current: MessageCard | None = None
+    for msg in messages:
+        msg = _ensure_plain(msg)
+        mtype = msg.get("type", "user")
+        if mtype == "assistant":
+            if current is None:
+                current = MessageCard(id=msg.get("id", ""), role="assistant")
+                cards.append(current)
+            _extend_assistant_card(current, msg, children_by_tool or {})
+        else:
+            current = None
+            cards.append(_simple_card(msg))
+    return cards
+
+
+def _ensure_plain(msg: dict[str, Any]) -> dict[str, Any]:
+    """Accept store-plain dicts or raw API message dicts."""
+    content = msg.get("content")
+    if (
+        isinstance(content, list)
+        and content
+        and isinstance(content[0], dict)
+        and "type" in content[0]
+        and "kind" not in content[0]
+    ):
+        from .models import normalize_raw
+
+        return normalize_raw(msg).as_plain()
+    return msg
+
+
+def _attachment_paths(items: Any) -> list[str]:
+    """Best-effort display names for prompt file attachments."""
+    out: list[str] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        source = item.get("source") or {}
+        for value in (
+            item.get("name"),
+            source.get("path") if isinstance(source, dict) else None,
+            source.get("uri") if isinstance(source, dict) else None,
+            item.get("path"),
+            item.get("uri"),
+        ):
+            if isinstance(value, str) and value:
+                out.append(value)
+                break
+    return out
+
+
+def parse_file_href(href: str) -> tuple[str, int]:
+    """``file:///abs/a.py?start=7&end=7`` -> ``(/abs/a.py, 7)`` (0 = no line)."""
+    parts = urlparse(href)
+    path = unquote(parts.path)
+    line = 0
+    bounds = parse_qs(parts.query).get("start") or []
+    if bounds:
+        try:
+            line = int(bounds[0])
+        except ValueError:
+            line = 0
+    return path, line
+
+
+def _attachment_chip(item: Any) -> BlockNode | None:
+    """One ``📎 name`` chip block for a prompt ``files[]`` entry.
+
+    ``file://`` sources get clickable refs (abs path + optional line, the
+    delegate paints the name as a link); ``data:``/inline sources stay plain
+    text - there is nothing for click-to-open to open.
+    """
+    if not isinstance(item, dict):
+        return None
+    uri = item.get("uri")
+    if not isinstance(uri, str) or not uri:
+        source = item.get("source") if isinstance(item.get("source"), dict) else {}
+        raw_source = source.get("uri") if isinstance(source, dict) else None
+        uri = raw_source if isinstance(raw_source, str) else ""
+    name = item.get("name")
+    if not isinstance(name, str) or not name:
+        name = uri.partition("?")[0].rsplit("/", 1)[-1] if uri else ""
+    if not name:
+        name = "attachment"
+    if uri.startswith("file://"):
+        path, line = parse_file_href(uri)
+        title = f"\U0001f4ce {name}" + (f":{line}" if line else "")
+        return BlockNode(
+            kind=BlockKind.ATTACH,
+            title=title,
+            clickable=False,
+            refs={"path": name, "abs": path, "line": line},
+        )
+    mime = item.get("mime")
+    suffix = f" ({mime})" if isinstance(mime, str) and mime else ""
+    return BlockNode(kind=BlockKind.ATTACH, title=f"\U0001f4ce {name}{suffix}", clickable=False)
+
+
+def _simple_card(msg: dict[str, Any]) -> MessageCard:
+    mtype = msg.get("type", "user")
+    text = msg.get("text") or ""
+    card = MessageCard(id=msg.get("id", ""), role=mtype, message_ids=[msg.get("id", "")])
+    if text:
+        big = len(text) > TEXT_COLLAPSE_CHARS
+        card.blocks.append(
+            BlockNode(
+                kind=BlockKind.TEXT,
+                text=text,
+                clickable=big,
+                collapsed=big,
+                title=(f"text ({len(text)} chars)" if big else ""),
+            )
+        )
+    attachments = msg.get("attachments") or {}
+    files_raw = attachments.get("files")
+    if not files_raw:  # raw API shape: files[] sits at the top level
+        top = msg.get("files")
+        if isinstance(top, list) and any(isinstance(x, dict) for x in top):
+            files_raw = top
+    files = _attachment_paths(files_raw)
+    for item in files_raw or []:
+        chip = _attachment_chip(item)
+        if chip is not None:
+            card.blocks.append(chip)
+    card.meta = {
+        "created": msg.get("created"),
+        "pending": bool(msg.get("pending")),
+        "files": files,
+        "attachments": {k: len(v) for k, v in attachments.items() if isinstance(v, list)},
+        "error": msg.get("error"),
+        "text_preview": text[:120],
+    }
+    if mtype not in ("user", "system") and not text:
+        card.blocks.append(BlockNode(kind=BlockKind.NOTICE, title=f"[{mtype}]", clickable=False))
+    return card
+
+
+def _extend_assistant_card(
+    card: MessageCard, msg: dict[str, Any], children_by_tool: dict[str, list[MessageCard]]
+) -> None:
+    mid = msg.get("id", "")
+    if mid:
+        card.message_ids.append(mid)
+    meta = card.meta
+    meta["agent"] = msg.get("agent") or meta.get("agent")
+    meta["model"] = msg.get("model") or meta.get("model")
+    if msg.get("cost") is not None:
+        meta["cost"] = (meta.get("cost") or 0.0) + float(msg["cost"])
+    tokens = msg.get("tokens")
+    if isinstance(tokens, dict):
+        acc = meta.setdefault("tokens", {"input": 0, "output": 0, "reasoning": 0})
+        for k in ("input", "output", "reasoning"):
+            acc[k] = acc.get(k, 0) + int(tokens.get(k) or 0)
+    meta["streaming"] = bool(meta.get("streaming")) or bool(msg.get("streaming"))
+    if msg.get("error"):
+        meta["error"] = msg["error"]
+    for path in msg.get("files") or []:
+        files = meta.setdefault("files", [])
+        if path not in files:
+            files.append(path)
+
+    for seg in msg.get("content") or []:
+        kind = seg.get("kind")
+        if kind == "text":
+            text = seg.get("text", "")
+            status = seg.get("status")
+            # never fold text that is still streaming; giant finished text
+            # starts collapsed (row-height clamp, see TEXT_COLLAPSE_CHARS)
+            big = len(text) > TEXT_COLLAPSE_CHARS and status not in ("streaming", "running")
+            card.blocks.append(
+                BlockNode(
+                    kind=BlockKind.TEXT,
+                    text=text,
+                    status=status,
+                    clickable=big,
+                    collapsed=big,
+                    title=(f"text ({len(text)} chars)" if big else ""),
+                    refs={"message_id": mid},
+                )
+            )
+        elif kind == "reasoning":
+            card.blocks.append(
+                BlockNode(
+                    kind=BlockKind.REASONING,
+                    title="Reasoning",
+                    text=seg.get("text", ""),
+                    status=seg.get("status"),
+                    collapsed=True,
+                    refs={"message_id": mid},
+                )
+            )
+        elif kind == "tool":
+            card.blocks.extend(_tool_blocks(seg, mid, children_by_tool))
+    if msg.get("error"):
+        err = msg["error"]
+        card.blocks.append(
+            BlockNode(
+                kind=BlockKind.NOTICE,
+                title="Step error",
+                text=err.get("message", str(err)) if isinstance(err, dict) else str(err),
+                status="error",
+            )
+        )
+
+
+def _tool_blocks(
+    seg: dict[str, Any], message_id: str, children_by_tool: dict[str, list[MessageCard]]
+) -> list[BlockNode]:
+    tool_name = (seg.get("tool_name") or "tool").lower()
+    tool_id = seg.get("tool_id") or ""
+    status = seg.get("status") or "running"
+    tool_input = seg.get("input") if isinstance(seg.get("input"), dict) else None
+    output = seg.get("output") or ""
+    meta = seg.get("meta") or {}
+    refs: dict[str, Any] = {"tool_id": tool_id, "message_id": message_id}
+
+    path = _tool_path(tool_input)
+    if path:
+        refs["path"] = path
+
+    title = f"{tool_name}: {path}" if path else tool_name
+    if status in ("running", "streaming"):
+        title += "  ⋯"
+
+    blocks: list[BlockNode] = []
+    # Diff-ish block for file tools (unified diff in input if present)
+    diff_text = _extract_diff(tool_input)
+    if diff_text:
+        blocks.append(
+            BlockNode(
+                kind=BlockKind.DIFF,
+                title=f"Diff: {path or tool_name}",
+                text=diff_text,
+                language="diff",
+                status=status,
+                collapsed=len(diff_text) > TOOL_COLLAPSE_CHARS,
+                refs=refs,
+            )
+        )
+    body_parts: list[str] = []
+    if tool_input is not None and not diff_text:
+        body_parts.append(json.dumps(tool_input, ensure_ascii=False, indent=None)[:800])
+    if output:
+        body_parts.append(output)
+    if seg.get("error"):
+        body_parts.append(str(seg["error"]))
+    body = "\n".join(p for p in body_parts if p)
+    collapsed = status in ("completed", "error") and (
+        len(body) > TOOL_COLLAPSE_CHARS or bool(meta.get("truncated"))
+    )
+    blocks.append(
+        BlockNode(
+            kind=BlockKind.TOOL,
+            title=title,
+            text=body,
+            status=status,
+            collapsed=collapsed,
+            refs=refs,
+        )
+    )
+    # Subagent attachment (level 2+)
+    child_cards = children_by_tool.get(tool_id)
+    if child_cards:
+        blocks.append(
+            BlockNode(
+                kind=BlockKind.SUBAGENT,
+                title=f"Subagent: {tool_name}" + (f" ({path})" if path else ""),
+                status=status,
+                collapsed=False,
+                children=[b for c in child_cards for b in c.blocks],
+                refs={**refs, "sessions": [c.id for c in child_cards]},
+            )
+        )
+    return blocks
+
+
+def _tool_path(tool_input: dict[str, Any] | None) -> str:
+    if not tool_input:
+        return ""
+    for key in ("path", "filePath", "file_path", "file", "filename"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _extract_diff(tool_input: dict[str, Any] | None) -> str:
+    if not tool_input:
+        return ""
+    for key in ("diff", "patch", "unified_diff", "unifiedDiff"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+# ------------------------------------------------------------- console debug
+def render_cards(
+    cards: list[MessageCard],
+    *,
+    width: int = 96,
+    expand_collapsed: bool = False,
+    preview_chars: int = 150,
+) -> str:
+    """ASCII rendering used by the CLI demo and tests (the GUI delegate paints
+    the same tree in Этап 3)."""
+
+    def clip(text: str) -> str:
+        text = text.replace("\r", "")
+        first = text.splitlines()
+        out = first[0][:preview_chars]
+        if len(text) > len(out) or len(first) > 1:
+            out += f"… (+{len(text) - len(first[0])} chars)"
+        return out
+
+    lines: list[str] = []
+
+    def render_block(block: BlockNode, indent: str) -> None:
+        marker = "▾" if (not block.collapsed or expand_collapsed) else "▸"
+        head = f"{indent}{marker} {block.title or block.kind.value}"
+        if block.status:
+            head += f" [{block.status}]"
+        lines.append(head)
+        if block.collapsed and not expand_collapsed:
+            return
+        inner = indent + "  "
+        if block.kind in (
+            BlockKind.TEXT,
+            BlockKind.REASONING,
+            BlockKind.TOOL,
+            BlockKind.DIFF,
+            BlockKind.NOTICE,
+        ):
+            for line in (block.text or "").splitlines() or [""]:
+                lines.append(f"{inner}{line[:width]}")
+        for child in block.children:
+            render_block(child, inner)
+
+    for card in cards:
+        meta_bits = []
+        if card.meta.get("agent"):
+            meta_bits.append(str(card.meta["agent"]))
+        model = card.meta.get("model")
+        if isinstance(model, dict):
+            model_id = model.get("id") or model.get("modelID") or model.get("providerID")
+            if model_id:
+                meta_bits.append(str(model_id))
+        if card.meta.get("cost"):
+            meta_bits.append(f"${card.meta['cost']:.4f}")
+        if card.meta.get("pending"):
+            meta_bits.append("queued")
+        if card.meta.get("streaming"):
+            meta_bits.append("streaming")
+        header = f"■ [{card.role}]" + (" " + " · ".join(meta_bits) if meta_bits else "")
+        lines.append(header)
+        if card.role in ("user", "system") and card.blocks:
+            for block in card.blocks:
+                lines.append(f"  {clip(block.text) or block.title}")
+        else:
+            for block in card.blocks:
+                render_block(block, "  ")
+        if card.meta.get("files"):
+            lines.append(f"  · files: {', '.join(card.meta['files'])}")
+    return "\n".join(lines)

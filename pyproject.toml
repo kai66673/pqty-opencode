@@ -1,0 +1,67 @@
+[project]
+name = "opencode-qt"
+version = "0.1.0"
+description = "PySide6 widget for embedding an OpenCode agent (OpenCode V2 HTTP/SSE API)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.6",
+    "httpx>=0.27",
+    "markdown>=3.5",
+    "pygments>=2.17",
+]
+
+[project.scripts]
+opencode-chat = "opencode_qt.chat_app:main"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.40.2",
+    "pytest>=8",
+    "ruff>=0.17.7",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["opencode_qt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B017"]
+
+[tool.basedpyright]
+pythonVersion = "3.10"
+typeCheckingMode = "recommended"
+include = ["opencode_qt", "tests", "tools"]
+# The OpenCode REST API returns untyped JSON (dict[str, Any]); the store and
+# cards mapper normalize it at runtime. Any-tracking noise is by design here.
+reportAny = false
+reportExplicitAny = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportUnknownArgumentType = false
+reportUnknownParameterType = false
+reportMissingParameterType = false
+# Qt idiom: QThread.run overrides without typing.override (py3.10 target).
+reportImplicitOverride = false
+# Deliberate split string literals for auth constants (see server.py).
+reportImplicitStringConcatenation = false
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+# Tests poke store internals on purpose...
+reportPrivateUsage = false
+# ...and fakes implement protocol methods whose parameters they ignore.
+reportUnusedParameter = false

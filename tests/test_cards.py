@@ -1,0 +1,238 @@
+"""Unit tests for the card mapper (Этап 2) using raw-API-shaped fixtures."""
+
+from typing import Any
+
+from opencode_qt.cards import BlockKind, build_cards, render_cards
+
+
+def _user(mid: str = "msg_u1", text: str = "hello") -> dict[str, Any]:
+    return {"id": mid, "type": "user", "text": text, "time": {"created": 50}}
+
+
+def _assistant(
+    mid: str = "msg_a1", content: list[dict[str, Any]] | None = None, finish: str | None = "stop"
+) -> dict[str, Any]:
+    return {
+        "id": mid,
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "content": content or [],
+        "finish": finish,
+        "cost": 0.01,
+        "tokens": {"input": 1, "output": 2, "reasoning": 3, "cache": {"read": 0, "write": 0}},
+        "time": {"created": 100},
+        "snapshot": {"files": ["a.py"]},
+    }
+
+
+def _tool(
+    tid: str,
+    name: str,
+    status: str = "completed",
+    input: dict[str, Any] | None = None,
+    output: str = "ok",
+) -> dict[str, Any]:
+    return {
+        "type": "tool",
+        "id": tid,
+        "name": name,
+        "executed": True,
+        "state": {
+            "status": status,
+            "input": input or {},
+            "content": [{"type": "text", "text": output}],
+            "metadata": {},
+        },
+    }
+
+
+def test_turn_grouping_and_part_mapping():
+    history = [
+        _user(),
+        _assistant(
+            "msg_a1",
+            [
+                {"type": "reasoning", "text": "thinking..."},
+                {"type": "text", "text": "Hello!"},
+                _tool("call_1", "edit", input={"path": "a.py", "diff": "--- a\n+++ b\n+print()\n"}),
+            ],
+        ),
+        _assistant("msg_a2", [{"type": "text", "text": "done"}]),
+    ]
+    cards = build_cards(history)
+    assert [c.role for c in cards] == ["user", "assistant"]
+    assistant_card = cards[1]
+    # consecutive assistant messages merge into one turn card
+    assert assistant_card.message_ids == ["msg_a1", "msg_a2"]
+    kinds = [b.kind for b in assistant_card.blocks]
+    assert kinds == [
+        BlockKind.REASONING,
+        BlockKind.TEXT,
+        BlockKind.DIFF,
+        BlockKind.TOOL,
+        BlockKind.TEXT,
+    ]
+    reasoning = assistant_card.blocks[0]
+    assert reasoning.collapsed is True
+    tool = assistant_card.blocks[3]
+    assert tool.status == "completed"
+    assert "a.py" in tool.refs["path"]
+    diff = assistant_card.blocks[2]
+    assert diff.language == "diff" and "+print()" in diff.text
+    assert assistant_card.meta["files"] == ["a.py"]
+
+
+def test_long_tool_output_auto_collapses():
+    history = [_assistant("msg_a1", [_tool("call_1", "bash", output="x" * 5000)])]
+    card = build_cards(history)[0]
+    tool = card.blocks[0]
+    assert tool.kind == BlockKind.TOOL and tool.collapsed is True
+
+
+def test_running_tool_shows_status_and_stays_expanded():
+    history = [
+        _assistant(
+            "msg_a1", [_tool("call_1", "bash", status="running", output="partial")], finish=None
+        )
+    ]
+    card = build_cards(history)[0]
+    tool = card.blocks[0]
+    assert tool.status == "running" and tool.collapsed is False
+    assert card.meta["streaming"] is True
+
+
+def test_subagent_nesting_under_task_tool():
+    parent = [
+        _assistant(
+            "msg_a1",
+            [
+                {
+                    "type": "tool",
+                    "id": "call_task",
+                    "name": "task",
+                    "executed": True,
+                    "state": {
+                        "status": "completed",
+                        "input": {"subagent_type": "explore", "prompt": "dig"},
+                        "content": [{"type": "text", "text": "found"}],
+                        "metadata": {},
+                    },
+                },
+            ],
+        )
+    ]
+    child_cards = build_cards(
+        [_user("msg_c1", "dig"), _assistant("msg_c2", [{"type": "text", "text": "found!"}])]
+    )
+    cards = build_cards(parent, children_by_tool={"call_task": child_cards})
+    blocks = cards[0].blocks
+    subagent = next(b for b in blocks if b.kind == BlockKind.SUBAGENT)
+    assert subagent.children, "nested level-2 blocks expected"
+    assert any("found!" in c.text for c in subagent.children)
+    assert subagent.refs["sessions"] == ["msg_c1", "msg_c2"]  # nested card ids
+    # rendered at level 2 (nested blocks appear in the ASCII render)
+    rendered = render_cards(cards)
+    assert "Subagent" in rendered
+
+
+def test_render_cards_smoke():
+    cards = build_cards([_user()])
+    text = render_cards(cards)
+    assert "[user]" in text and "hello" in text
+
+
+# ------------------------------------------------------- attachment chips (5.4)
+def test_user_attachment_chips() -> None:
+    msg = {
+        "id": "msg_ua",
+        "type": "user",
+        "text": "look at this",
+        "time": {"created": 60},
+        "files": [
+            {"uri": "file:///%20dir/main.py?start=10&end=14", "name": "main.py"},
+            {"uri": "data:text/plain;base64,AAA", "name": "diagnostics.txt", "mime": "text/plain"},
+        ],
+    }
+    cards = build_cards([msg])
+    chips = [b for b in cards[0].blocks if b.kind == BlockKind.ATTACH]
+    assert len(chips) == 2
+    first, second = chips
+    assert "main.py" in first.title and ":10" in first.title
+    assert first.refs == {"path": "main.py", "abs": "/ dir/main.py", "line": 10}
+    assert first.clickable is False  # header must not toggle, only the path opens
+    assert "diagnostics.txt" in second.title and "text/plain" in second.title
+    assert second.refs == {}  # data: source -> not clickable
+    # display names still land in meta (existing behaviour)
+    assert cards[0].meta["files"] == ["main.py", "diagnostics.txt"]
+
+
+def test_no_chips_without_attachments() -> None:
+    cards = build_cards([_user()])
+    assert not [b for b in cards[0].blocks if b.kind == BlockKind.ATTACH]
+
+
+def test_attachment_change_bumps_revision() -> None:
+    from opencode_qt.chat_controller import card_revision
+
+    plain_no = {"id": "m", "type": "user", "text": "t", "attachments": {}}
+    plain_with = {
+        "id": "m",
+        "type": "user",
+        "text": "t",
+        "attachments": {"files": [{"uri": "file:///a/x.py", "name": "x.py"}]},
+    }
+    r0 = card_revision(build_cards([plain_no])[0])
+    r1 = card_revision(build_cards([plain_with])[0])
+    assert r0 != r1
+
+
+def test_giant_text_blocks_start_collapsed() -> None:
+    from opencode_qt.cards import TEXT_COLLAPSE_CHARS
+
+    big = "x " * (TEXT_COLLAPSE_CHARS)  # spaced words: wraps like prose
+    msg = {
+        "id": "msg_a",
+        "type": "assistant",
+        "agent": "b",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 1},
+        "content": [
+            {"type": "text", "text": big, "status": "completed"},
+            {"type": "text", "text": "short one", "status": "completed"},
+        ],
+    }
+    cards = build_cards([msg])
+    texts = [b for b in cards[0].blocks if b.kind == BlockKind.TEXT]
+    assert texts[0].collapsed and texts[0].clickable  # foldable monster
+    assert texts[0].title and "chars" in texts[0].title
+    assert not texts[1].collapsed and not texts[1].clickable
+    # streaming text is never folded (the user must see it arrive): store-plain
+    # shaped message with the segment status left as "streaming"
+    plain = {
+        "id": "msg_b",
+        "type": "assistant",
+        "text": "",
+        "content": [
+            {
+                "kind": "text",
+                "key": "text:o0",
+                "ordinal": 0,
+                "text": big,
+                "status": "streaming",
+                "full": True,
+            },
+        ],
+    }
+    cards2 = build_cards([plain])
+    t2 = [b for b in cards2[0].blocks if b.kind == BlockKind.TEXT]
+    assert not t2[0].collapsed
+
+
+def test_giant_user_text_collapsed() -> None:
+    from opencode_qt.cards import TEXT_COLLAPSE_CHARS
+
+    msg = {"id": "u1", "type": "user", "text": "y " * TEXT_COLLAPSE_CHARS, "time": {"created": 1}}
+    card = build_cards([msg])[0]
+    assert card.blocks[0].collapsed and card.blocks[0].clickable

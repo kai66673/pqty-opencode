@@ -1,0 +1,61 @@
+# OpenCode V2 HTTP API - проверенные заметки (v2.5.1)
+
+Всё ниже проверено запросами к живому shared-сервису 2026-12-16.
+
+## Отличия от исходного плана (V1 -> V2)
+
+| План (V1) | Реальность V2 |
+|---|---|
+| `GET /session`, `POST /session` | `GET/POST /api/session` (cursor-пагинация; `order`+`cursor` вместе - 400) |
+| `GET /session/{id}/message` | `GET /api/session/{id}/message` (parts в `content[]`: text/reasoning/tool) |
+| `POST /session/{id}/prompt_async` | `POST /api/session/{id}/prompt` (тоже асинхронный; идемпотентен по `id`) |
+| `POST /session/{id}/abort` | `POST /api/session/{id}/interrupt` (query `resume`) |
+| Порт 4096, `OPENCODE_SERVER_PASSWORD` | Порт динамический; регистрация в `$XDG_STATE_HOME/opencode/service.json` (`url`, `pid`, secret). Basic-auth: логин строго `opencode` |
+| `GET /event?directory=` | `GET /api/event` без directory; фильтр по `event.location.directory` на клиенте; query `types`; поток volatile; keepalive `: heartbeat` ~10 с |
+| `message.part.delta` и т.п. | `session.text.started/delta/ended`, `session.reasoning.*`, `session.tool.input.called/progress/success/failed`, `session.step.*`, `session.execution.*`, `session.idle`, `permission.asked/replied`, `session.inbox.enqueued/delivered` |
+| `patch`/`file` как parts | Диффы живут в tool-частях (`edit`/`write`...) + `snapshot.files` сообщения |
+
+## Детали, важные для стрима
+
+- `session.text.delta`: `{assistantMessageID, ordinal, delta}`; `ordinal` - счётчик
+  частей **по типу** (per-kind), что используется в индексах `store.py`
+  (`text:o0`, `reasoning:o0`, `tool:<call_id>`).
+- `session.text.ended` / `session.reasoning.ended` несут полный текст части;
+  финальная сверка всё равно идёт через `GET /api/session/{id}/message/{messageID}`
+  (`session.step.ended` -> reconcile) - гарантия против потерь volatile-стрима.
+- `session.tool.input.started` даёт `name`; `input.ended` - собранный JSON-вход;
+  `tool.success/failed` - `content[]` (`{type:text}` и/или `{type:file,uri,mime}`).
+- `permission.asked` -> `POST /api/session/{sid}/permission/{rid}/reply`
+  c `decision: once|always|reject` - совпадает с планом.
+- Субагенты: дочерние сессии (`parentID`), события приходят в общий поток;
+  привязка к tool-блоку `subagent`/`task` - по порядку создания (см.
+  `store._collect_child_cards`, кастомизируется колбэком `child_match`).
+- `ManagedServer` (`opencode serve --port ...`) не трогает регистрацию
+  shared-сервиса и видит общие сессии (общая база). Проверено: до/после - идентично.
+
+## usage / tokens - грабля для метра контекста (проверено 2026-12-17)
+
+- `session.usage.updated` несёт **накопленные итоги сессии**: `input`/`output`/
+  `cache.read` суммируются по всем LLM-вызовам (проверено живьём: 2 вызова ->
+  `cache.read` 490, затем 490+5502=5992; у рабочей сессии на счётчик выходило
+  64M при лимите 262k). `id` сообщения в payload нет (`mid: None`).
+- **Реальные per-message токены** (для метра контекста) приходят в
+  `session.step.ended` (`assistantMessageID` + `tokens`) и в истории
+  `GET /api/session/{id}/message`.
+- Объект сессии в списке (`GET /api/session`) тоже содержит cumulative
+  `tokens`/`cost` - не путать с per-message.
+- Поэтому store хранит `session.usage.updated` отдельно (`session_usage()`),
+  в записи сообщений не смешивает; метр строится только на step.ended/истории.
+
+## prompt-вложения (проверено живьём 2026-12-17, OpenAPI с shared-сервиса)
+
+- `POST /api/session/{id}/prompt` принимает `files: [PromptInput.FileAttachment]`:
+  `{"uri": ..., "name"?, "description"?, "source"?, "mention"?}` (required только `uri`).
+- `uri` - URL **на стороне сервера**: `file:///abs/path` (файл/директория),
+  `file:///abs/path?start=N&end=M` (строки текстового файла), `data:<mime>;base64,...`,
+  или `media:`-ref из сообщения. Лимит 20 MiB. Сервер сам читает file:// -
+  клиент передаёт только URI (проверено: range строки попал в контекст модели).
+- В истории вложения лежат в user-сообщении как `files: [{data(base64), mime,
+  name, source:{type:inline|uri, uri}}]` - `normalize_raw` уже складывает их в
+  `MessageRecord.attachments["files"]`.
+- `agents`/`skills` - массивы `{name, mention?}` (@-упоминания, отдельный field).

@@ -1,0 +1,1112 @@
+# pyright: reportPrivateUsage=false
+# pyright: reportUnannotatedClassAttribute=false
+# pyright: reportUnknownLambdaType=false
+# pyright: reportUnusedCallResult=false
+"""Этап 3 GUI tests (offscreen): model diffs, collapse persistence, delegate
+layout cache + hit testing, copy/hover, resize relayout, html helpers."""
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from fakes import CHILD_HISTORY, CHILD_SESSION, FakeClient, ev
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
+from PySide6.QtGui import QMouseEvent, QPainter, QPixmap
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QWidget
+
+from opencode_qt import (
+    BlockKind,
+    ChatController,
+    ChatListView,
+    OpenCodeSessionStore,
+    iter_blocks,
+)
+from opencode_qt.chat_delegate import diff_to_qthtml, escaped_pre, markdown_to_qthtml
+from opencode_qt.chat_model import CardRole, RevisionRole
+
+
+def _mouse(
+    event_type: QEvent.Type,
+    pos,
+    button: Qt.MouseButton = Qt.MouseButton.NoButton,
+) -> QMouseEvent:
+    return QMouseEvent(event_type, pos, pos, button, button, Qt.KeyboardModifier.NoModifier)
+
+
+class Rig:
+    def __init__(self, app: QApplication, history: list[dict[str, Any]] | None = None) -> None:
+        self.app = app
+        self.client = FakeClient() if history is None else FakeClient(history=history)
+        self.store = OpenCodeSessionStore(self.client, directory="/proj")
+        self.controller = ChatController(self.store)
+        self.inserted: list[tuple[int, int]] = []
+        self.removed: list[tuple[int, int]] = []
+        self.changed: list[tuple[int, int]] = []
+        self.model = self.controller.model
+        _ = self.model.rowsInserted.connect(lambda _p, f, last: self.inserted.append((f, last)))
+        _ = self.model.rowsAboutToBeRemoved.connect(
+            lambda _p, f, last: self.removed.append((f, last))
+        )
+        _ = self.model.dataChanged.connect(
+            lambda tl, br, roles=None: self.changed.append((tl.row(), br.row()))
+        )
+        self.controller.set_session("ses_1")
+        # child widgets inside an owned container: the offscreen platform
+        # re-grows *top-level* windows to the screen, children stay put
+        self.window = QWidget()
+        self.window.resize(720, 500)
+        self.view = ChatListView(self.controller, self.window)
+        self.view.setGeometry(0, 0, 720, 500)
+        self.window.show()
+        app.processEvents()
+        # make the resize-relayout deterministic, then ignore load-time signals
+        self.view.relayout_now()
+        self.load_inserted = list(self.inserted)
+        self.inserted.clear()
+        self.removed.clear()
+        self.changed.clear()
+
+    def option_for(self, row: int):
+        return self.view.item_option(self.model.index(row))
+
+    def row_of_block(self, block_id: str) -> int:
+        for card in self.model.cards():
+            for bid, _block, _path in iter_blocks(card):
+                if bid == block_id:
+                    return self.model.row_of(card.id)
+        raise KeyError(block_id)
+
+    def entry(self, block_id: str):
+        row = self.row_of_block(block_id)
+        opt = self.option_for(row)
+        lay = self.view.delegate.layout_for(self.model.index(row), opt)
+        assert lay is not None
+        for entry in lay.entries:
+            if entry.block_id == block_id:
+                return opt, entry
+        raise KeyError(block_id)
+
+    def click(self, block_id: str, part: str) -> bool:
+        opt, entry = self.entry(block_id)
+        row = self.row_of_block(block_id)
+        rect = entry.copy_rect if part == "copy" else entry.header
+        assert rect is not None
+        pos = opt.rect.topLeft() + rect.center()
+        event = _mouse(QEvent.Type.MouseButtonPress, pos, Qt.MouseButton.LeftButton)
+        return self.view.delegate.editorEvent(event, self.model, opt, self.model.index(row))
+
+
+@pytest.fixture()
+def rig(qapp: QApplication) -> Iterator[Rig]:
+    yield Rig(qapp)
+
+
+# -------------------------------------------------------------------------- model
+def test_load_populates_rows(rig: Rig) -> None:
+    assert rig.model.rowCount() == 2
+    assert rig.load_inserted == [(0, 1)]
+    assert rig.changed == []
+    card = rig.model.card_at(1)
+    assert card is not None and card.role == "assistant"
+
+
+def test_model_roles_and_revisions(rig: Rig) -> None:
+    idx = rig.model.index(1)
+    card = idx.data(CardRole)
+    rev = idx.data(RevisionRole)
+    assert card is not None and isinstance(rev, int) and rev != 0
+    assert rig.model.row_of(card.id) == 1
+    assert rig.model.data(rig.model.index(0), RevisionRole) != rev
+
+
+def test_stream_update_touches_one_row(rig: Rig) -> None:
+    rig.store._on_raw_event(
+        ev(
+            "e1",
+            "session.step.started",
+            {
+                "sessionID": "ses_1",
+                "agent": "build",
+                "assistantMessageID": "msg_a2",
+                "model": {"providerID": "p", "id": "m"},
+            },
+        )
+    )
+    rig.controller.sync_now()
+    assert rig.model.rowCount() == 2  # merged into the current assistant card
+    assert rig.inserted == []  # no new rows
+    assert rig.changed == [(1, 1)]
+
+
+def test_inbox_user_appends_tail(rig: Rig) -> None:
+    rig.inserted.clear()
+    rig.store._on_raw_event(
+        ev(
+            "e2",
+            "session.inbox.enqueued",
+            {
+                "sessionID": "ses_1",
+                "inboxID": "msg_u2",
+                "item": {"type": "user", "payload": {"text": "next question"}},
+            },
+            created=50,
+        )
+    )
+    rig.controller.sync_now()
+    assert rig.model.rowCount() == 3
+    assert rig.inserted == [(2, 2)]
+    assert rig.changed == []
+
+
+def test_debounce_timer_batches(rig: Rig) -> None:
+    before = rig.model.rowCount()
+    rig.store._on_raw_event(
+        ev(
+            "e3",
+            "session.step.started",
+            {"sessionID": "ses_1", "agent": "build", "assistantMessageID": "msg_a3", "model": {}},
+        )
+    )
+    # no sync_now(): the debounce timer (70ms) must flush the pending row
+    assert rig.changed == []
+    QTest.qWait(250)
+    assert rig.model.rowCount() == before
+    assert rig.changed.count((1, 1)) == 1
+
+
+def test_remove_tail_rows(rig: Rig) -> None:
+    # feed the diff engine a rebuilt list that lost the last card
+    cards = rig.model.cards()
+    rig.controller._apply_diff(cards[:1], {c.id: 7 for c in cards[:1]})
+    assert rig.model.rowCount() == 1
+    assert rig.removed == [(1, 1)]
+
+
+# ---------------------------------------------------------------- collapse state
+def test_collapse_override_survives_rebuild(rig: Rig) -> None:
+    tool_id = "msg_a1#2"  # the bash tool block of the assistant card
+    first = rig.controller.find_block(tool_id)
+    assert first is not None and first.collapsed is False
+    rig.controller.toggle_collapse(tool_id)
+    # (fresh lookup: the rebuild replaces BlockNode objects)
+    second = rig.controller.find_block(tool_id)
+    assert second is not None and second.collapsed is True
+    # stream a follow-up part -> mapper rebuilds the card with default state;
+    # the override must win
+    rig.store._on_raw_event(
+        ev(
+            "e4",
+            "session.text.delta",
+            {
+                "sessionID": "ses_1",
+                "assistantMessageID": "msg_a1",
+                "ordinal": 1,
+                "delta": "more text",
+            },
+        )
+    )
+    rig.controller.sync_now()
+    tool_again = rig.controller.find_block(tool_id)
+    assert tool_again is not None and tool_again.collapsed is True
+    assert rig.controller._overrides[tool_id] is True
+
+
+def test_click_header_toggles_and_notifies(rig: Rig) -> None:
+    tool_id = "msg_a1#2"
+    rig.changed.clear()
+    # the delegate consumes every press inside a card (QListView must never
+    # see it - its press handling would move the current index and jump the
+    # viewport to the top of a tall row)
+    assert rig.click(tool_id, "header") is True
+    first = rig.controller.find_block(tool_id)
+    assert first is not None and first.collapsed is True
+    assert rig.changed, "dataChanged must fire for the toggled card"
+    assert rig.click(tool_id, "header") is True
+    second = rig.controller.find_block(tool_id)
+    assert second is not None and second.collapsed is False
+
+
+def test_nonclickable_header_is_not_hit(rig: Rig) -> None:
+    text_id = "msg_a1#1"
+    text_block = rig.controller.find_block(text_id)
+    assert text_block is not None and text_block.clickable is False
+    # consumed (the view must not see any card press) but inert: no toggle
+    assert rig.click(text_id, "header") is True
+    again = rig.controller.find_block(text_id)
+    assert again is not None and again.collapsed is False
+
+
+def test_real_click_header_toggles_without_selection(rig: Rig) -> None:
+    """Regression (user report): a press on a header used to be consumed by
+    the delegate (highlight stuck on the old row), then the row-selection it
+    caused made QListView jump to the top of tall rows. Now rows are not
+    selectable at all: one real mouse press on a header must collapse/expand
+    the block, select nothing, and not move the selection/scroll machinery."""
+    tool_id = "msg_a1#2"
+    row = rig.row_of_block(tool_id)
+    idx = rig.model.index(row)
+    _opt, entry = rig.entry(tool_id)
+    assert entry.header is not None
+    pos = rig.view.visualRect(idx).topLeft() + entry.header.center()
+
+    cur_before = rig.view.currentIndex()
+    QTest.mouseClick(
+        rig.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos
+    )
+    rig.app.processEvents()
+    sel = rig.view.selectionModel()
+    assert sel is None or not sel.isSelected(idx), "rows must not be selectable at all"
+    assert rig.view.currentIndex() == cur_before, "the press must not move the current index"
+    block = rig.controller.find_block(tool_id)
+    assert block is not None and block.collapsed is True  # and toggle it
+
+
+# ---------------------------------------------------------------- no selection
+TALL_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_u1", "type": "user", "text": "hi", "time": {"created": 10}},
+    {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 20, "completed": 30},
+        "content": [{"type": "text", "text": "\n".join(f"line {i}" for i in range(400))}],
+    },
+]
+
+
+def test_click_in_tall_card_selects_and_jumps_nothing(qapp: QApplication) -> None:
+    """Regression (user report): clicking a file link or body inside a card
+    TALLER than the viewport selected the row, and QListView dutifully
+    scrolled the current item to the top of the viewport - every click
+    jumped the view. Rows are NoSelection now: a plain body click inside a
+    tall card must not change the scroll position nor create a selection."""
+    rig = Rig(qapp, history=TALL_HISTORY)
+    rig.view.setGeometry(0, 0, 720, 150)  # viewport far shorter than the card
+    rig.view.relayout_now()
+    qapp.processEvents()
+
+    row = rig.model.row_of("msg_a1")
+    idx = rig.model.index(row)
+    bar = rig.view.verticalScrollBar()
+    assert bar.maximum() > 300, "the card must be taller than the viewport"
+    bar.setValue(1500)
+    qapp.processEvents()
+
+    lay = rig.view.delegate.layout_for(idx, rig.view.item_option(idx))
+    assert lay is not None
+    body = next(e.body_rect for e in lay.entries if e.body_rect is not None)
+    # a viewport point ~80px below the top edge, inside the card's body text
+    vr = rig.view.visualRect(idx)
+    local_y = 80 - vr.top()  # card-local y of the viewport's 80px line
+    assert body.top() < local_y < body.bottom(), "the click must land inside body text"
+    pt = QPoint(body.left() + 10, 80)
+
+    before = bar.value()
+    cur_before = rig.view.currentIndex()
+    QTest.mouseClick(
+        rig.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt
+    )
+    qapp.processEvents()
+    sel = rig.view.selectionModel()
+    # NoSelection keeps a selection model around (current-index bookkeeping),
+    # but it must never select anything
+    assert sel is None or not sel.hasSelection(), "rows must not be selectable at all"
+    assert rig.view.currentIndex() == cur_before, "a body click must not move the current index"
+    assert abs(bar.value() - before) <= 2, "a body click must not jump the scroll"
+
+
+# ------------------------------------------------------------------ copy + hover
+def test_copy_icon_puts_block_text_in_clipboard(rig: Rig) -> None:
+    tool_id = "msg_a1#2"
+    _opt, entry = rig.entry(tool_id)
+    assert entry.copy_rect is not None
+    assert rig.click(tool_id, "copy") is True
+    clip = QApplication.clipboard().text()
+    block = rig.controller.find_block(tool_id)
+    assert block is not None and clip == block.text
+
+
+def test_copy_works_on_collapsed_block(rig: Rig) -> None:
+    reason_id = "msg_a1#0"
+    _opt, entry = rig.entry(reason_id)
+    assert entry.copy_rect is not None  # copyable even while collapsed
+    reason = rig.controller.find_block(reason_id)
+    assert reason is not None and reason.collapsed is True
+    assert rig.click(reason_id, "copy") is True
+    block = rig.controller.find_block(reason_id)
+    assert block is not None and QApplication.clipboard().text() == block.text
+
+
+def test_hover_sets_pointing_cursor(rig: Rig) -> None:
+    tool_id = "msg_a1#2"
+    opt, entry = rig.entry(tool_id)
+    assert entry.header is not None
+    row = rig.row_of_block(tool_id)
+    pos = opt.rect.topLeft() + entry.header.center()
+    move = _mouse(QEvent.Type.MouseMove, pos)
+    rig.view.delegate.editorEvent(move, rig.model, opt, rig.model.index(row))
+    assert rig.view.delegate._hover == ("msg_a1", tool_id, "header")
+    assert rig.view.viewport().cursor().shape() == Qt.CursorShape.PointingHandCursor
+    # move far below all content -> hover cleared, cursor back to arrow
+    br = opt.rect.bottomRight()
+    far = _mouse(QEvent.Type.MouseMove, QPoint(br.x() + 50, br.y() + 500))
+    rig.view.delegate.editorEvent(far, rig.model, opt, rig.model.index(row))
+    assert rig.view.delegate._hover is None
+    assert rig.view.viewport().cursor().shape() == Qt.CursorShape.ArrowCursor
+
+
+def test_hit_test_public_api(rig: Rig) -> None:
+    tool_id = "msg_a1#2"
+    opt, entry = rig.entry(tool_id)
+    assert entry.header is not None
+    row = rig.row_of_block(tool_id)
+    idx = rig.model.index(row)
+    pos = opt.rect.topLeft() + entry.header.center()
+    assert rig.view.delegate.hit_test(idx, opt, pos) == (tool_id, "header")
+    tl = opt.rect.topLeft()
+    assert rig.view.delegate.hit_test(idx, opt, QPoint(tl.x() - 10, tl.y() - 10)) is None
+
+
+# ------------------------------------------------------------------- paint/cache
+def test_size_hint_cached(rig: Rig) -> None:
+    idx = rig.model.index(1)
+    opt = rig.option_for(1)
+    delegate = rig.view.delegate
+    first = delegate.sizeHint(opt, idx)
+    assert first.height() > 50
+    n_before = len(delegate._cache)
+    again = delegate.sizeHint(opt, idx)
+    assert again == first
+    assert len(delegate._cache) == n_before
+
+
+def test_paint_all_rows_without_errors(rig: Rig) -> None:
+    pixmap = QPixmap(rig.view.viewport().size())
+    painter = QPainter(pixmap)
+    try:
+        for row in range(rig.model.rowCount()):
+            rig.view.delegate.paint(painter, rig.option_for(row), rig.model.index(row))
+    finally:
+        painter.end()
+    assert not pixmap.isNull()
+
+
+def test_resize_relayouts_with_new_width(rig: Rig) -> None:
+    # long wrapped text so the narrower width really costs extra height
+    rig.store._on_raw_event(
+        ev(
+            "e5",
+            "session.text.delta",
+            {
+                "sessionID": "ses_1",
+                "assistantMessageID": "msg_a1",
+                "ordinal": 1,
+                "delta": "lorem ipsum dolor sit amet " * 20,
+            },
+        )
+    )
+    rig.controller.sync_now()
+    idx = rig.model.index(1)
+    delegate = rig.view.delegate
+    wide = delegate.sizeHint(rig.option_for(1), idx)
+    rig.view.resize(420, 500)
+    rig.app.processEvents()
+    QTest.qWait(300)  # 120ms debounce + margin
+    assert rig.view.viewport().width() <= 420
+    widths = {key[2] for key in delegate._cache}
+    assert all(w <= 420 for w in widths), f"stale widths in cache: {widths}"
+    narrow = delegate.sizeHint(rig.option_for(1), idx)
+    assert narrow.height() > wide.height()
+
+
+# --------------------------------------------------------------------- html helpers
+def test_markdown_to_qthtml_inlines_colors() -> None:
+    html = markdown_to_qthtml("```python\nx = 1  # comment\n```")
+    assert "<font color=" in html
+    assert "<span" not in html
+    assert "font-family:monospace" in html
+
+
+def test_markdown_plain_text_passthrough() -> None:
+    html = markdown_to_qthtml("just **bold** words")
+    assert "<strong>bold</strong>" in html
+
+
+def test_diff_html_colors_lines() -> None:
+    html = diff_to_qthtml("+added\n-removed\n@@ hunk @@\n context")
+    assert "#1a7f37" in html and "#cf222e" in html and "#8250df" in html
+    assert "<pre" in html
+
+
+# ------------------------------------------------------------------ subagent blocks
+def test_subagent_children_render_and_collapse(qapp: QApplication) -> None:
+    client = FakeClient(
+        history=[
+            {
+                "id": "msg_a9",
+                "type": "assistant",
+                "agent": "build",
+                "finish": "stop",
+                "time": {"created": 40},
+                "content": [
+                    {
+                        "type": "tool",
+                        "id": "call_t1",
+                        "name": "task",
+                        "executed": True,
+                        "state": {
+                            "status": "completed",
+                            "input": {"prompt": "search"},
+                            "content": [{"type": "text", "text": "done"}],
+                            "metadata": {},
+                        },
+                    }
+                ],
+            },
+        ],
+        child_sessions={"ses_1": [CHILD_SESSION]},
+        child_histories={"ses_c1": CHILD_HISTORY},
+    )
+    store = OpenCodeSessionStore(client, directory="/proj")
+    controller = ChatController(store)
+    controller.set_session("ses_1")
+    window = QWidget()
+    window.resize(720, 500)
+    view = ChatListView(controller, window)
+    view.setGeometry(0, 0, 720, 500)
+    window.show()
+    qapp.processEvents()
+    try:
+        card = controller.model.card_at(0)
+        assert card is not None
+        sub_blocks = [b for b in card.blocks if b.kind is BlockKind.SUBAGENT]
+        assert len(sub_blocks) == 1, "task tool must gain a SUBAGENT block"
+        sub_id = next(bid for bid, b, _ in iter_blocks(card) if b.kind is BlockKind.SUBAGENT)
+
+        idx = controller.model.index(0)
+        opt = view.item_option(idx)
+        lay_open = view.delegate.layout_for(idx, opt)
+        assert lay_open is not None
+        ids_open = [e.block_id for e in lay_open.entries]
+        assert any(cid.startswith(sub_id) for cid in ids_open), (
+            "child blocks must render under the subagent header"
+        )
+
+        assert controller.toggle_collapse(sub_id) is None  # fire and forget
+        lay_shut = view.delegate.layout_for(
+            controller.model.index(0), view.item_option(controller.model.index(0))
+        )
+        assert lay_shut is not None
+        ids_shut = [e.block_id for e in lay_shut.entries]
+        assert not any(cid.startswith(sub_id + "/") for cid in ids_shut), (
+            "collapsing SUBAGENT must skip the whole child subtree"
+        )
+        assert sub_id in ids_shut
+    finally:
+        window.deleteLater()
+        _ = qapp.processEvents()
+
+
+# ---------------------------------------------------------------- body rendering
+def test_body_pixels_actually_painted(rig: Rig) -> None:
+    """Regression: drawContents(painter, rect) silently clips instead of
+    positioning, which made every block body invisible."""
+    from PySide6.QtGui import QImage, QPainter
+
+    img = QImage(720, 500, QImage.Format.Format_RGB32)
+    img.fill(rig.view.palette().color(rig.view.backgroundRole()))
+    painter = QPainter(img)
+    try:
+        for row in range(rig.model.rowCount()):
+            rig.view.delegate.paint(painter, rig.option_for(row), rig.model.index(row))
+    finally:
+        painter.end()
+    # the tool body of msg_a1#2 must contain white text inside its body_rect
+    opt2, entry = rig.entry("msg_a1#2")
+    assert entry.body_rect is not None and entry.doc is not None
+    # copy borrowed C++ rect values into plain ints before using them later
+    bx, by = entry.body_rect.x(), entry.body_rect.y()
+    bw, bh = entry.body_rect.width(), entry.body_rect.height()
+    ox, oy = opt2.rect.x(), opt2.rect.y()
+    bright = sum(
+        1
+        for y in range(by + oy, by + oy + bh)
+        for x in range(bx + ox, bx + ox + bw)
+        if (img.pixel(x, y) & 0xFFFFFF) > 0x9A9A9A
+    )
+    assert bright > 50, "block body rendered no visible text"
+
+
+def test_dark_and_light_helper_variants() -> None:
+    light = markdown_to_qthtml("```python\nx = 1\n```")
+    dark = markdown_to_qthtml("```python\nx = 1\n```", dark=True)
+    assert "#f8f8f8" in light and "#202020" not in light
+    assert "#202020" in dark and "#f8f8f8" not in dark
+    dark_diff = diff_to_qthtml("+a\n ctx", dark=True)
+    assert "#3fb950" in dark_diff
+    assert "#1a7f37" in diff_to_qthtml("+a\n ctx")
+
+
+def test_pre_bodies_wrap_instead_of_clipping() -> None:
+    """Regression: plain <pre> in Qt rich text never wraps, so long
+    single-line reasoning/tool payloads were cut at the card edge."""
+    from PySide6.QtGui import QTextDocument
+
+    doc = QTextDocument()
+    doc.setDocumentMargin(0)
+    doc.setHtml(escaped_pre("WORD " * 80))
+    doc.setTextWidth(300)
+    assert doc.size().height() > 3 * doc.defaultFont().pointSize() * 3
+    assert "white-space:pre-wrap" in markdown_to_qthtml("```py\ncode\n```")
+    assert "white-space:pre-wrap" in diff_to_qthtml("+x")
+
+
+# ---------------------------------------------------------------- path links (5.3)
+FILE_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_fu", "type": "user", "text": "fix it", "time": {"created": 10}},
+    {
+        "id": "msg_fa",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "strata", "id": "fake-model"},
+        "finish": "stop",
+        "time": {"created": 20},
+        "content": [
+            {
+                "type": "text",
+                "text": "the fix in src/app.py:12 matters and https://ex.com/x.py stays plain",
+            },
+            {
+                "type": "tool",
+                "id": "call_edit",
+                "name": "edit",
+                "executed": True,
+                "state": {
+                    "status": "completed",
+                    "input": {
+                        "path": "src/app.py",
+                        "diff": "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-old\n+new\n",
+                    },
+                    "content": [{"type": "text", "text": "applied"}],
+                    "metadata": {},
+                },
+            },
+        ],
+    },
+]
+
+
+def _block_id_by_kind(rig: Rig, kind: BlockKind, contains: str = "") -> str:
+    for card in rig.model.cards():
+        for bid, block, _p in iter_blocks(card):
+            if block.kind is kind and (not contains or contains in (block.text or "")):
+                return bid
+    raise KeyError(f"no {kind} block")
+
+
+def _file_rig(qapp: QApplication) -> Rig:
+    rig = Rig(qapp, history=FILE_HISTORY)
+    rig.view.set_base_dir("/proj")  # session directory for relative paths
+    return rig
+
+
+def _click_rect(rig: Rig, bid: str, rect: QRectF | QRect) -> bool:
+    opt, _entry = rig.entry(bid)
+    center = rect.center()
+    pos = opt.rect.topLeft() + QPoint(int(center.x()), int(center.y()))
+    event = _mouse(QEvent.Type.MouseButtonPress, pos, Qt.MouseButton.LeftButton)
+    return rig.view.delegate.editorEvent(
+        event, rig.model, opt, rig.model.index(rig.row_of_block(bid))
+    )
+
+
+def test_linkify_helpers() -> None:
+    from opencode_qt.cards import parse_file_href
+    from opencode_qt.chat_delegate import linkify_paths
+
+    html, pairs = linkify_paths("edit src/app.py:42 ok", "/srv", "#123456")
+    assert pairs == [("src/app.py:42", "file:///srv/src/app.py?start=42&end=42")]
+    assert '<a href="file:///srv/src/app.py?start=42&end=42"' in html
+    # URLs are never mistaken for paths; existing anchors are left alone
+    html2, pairs2 = linkify_paths("go https://ex.com/x.py and <a href='x'>a/b.py</a>", "/s", "#0")
+    assert pairs2 == [] and "<a href='x'>a/b.py</a>" in html2
+    # no base dir -> no linkification at all
+    assert linkify_paths("src/app.py", None, "#0") == ("src/app.py", [])
+    assert parse_file_href("file:///a/b%20c.py?start=7&end=7") == ("/a/b c.py", 7)
+    assert parse_file_href("file:///plain") == ("/plain", 0)
+
+
+def test_text_anchor_click_emits_file_requested(qapp: QApplication) -> None:
+    rig = _file_rig(qapp)
+    bid = _block_id_by_kind(rig, BlockKind.TEXT, "src/app.py")
+    _opt, entry = rig.entry(bid)
+    assert entry.anchors, "expected a clickable path anchor in TEXT body"
+    calls: list[tuple[str, int]] = []
+    _ = rig.view.delegate.fileRequested.connect(lambda pth, ln: calls.append((pth, ln)))
+    assert _click_rect(rig, bid, entry.anchors[0][0])
+    assert calls == [("/proj/src/app.py", 12)]
+    # the URL token must NOT be linkified
+    assert not any("ex.com" in href for _r, href in entry.anchors)
+
+
+def test_header_path_chip_click_opens_without_toggling(qapp: QApplication) -> None:
+    rig = _file_rig(qapp)
+    bid = _block_id_by_kind(rig, BlockKind.TOOL)
+    _opt, entry = rig.entry(bid)
+    assert entry.path_rect is not None, "TOOL header path should be clickable"
+    calls: list[tuple[str, int]] = []
+    _ = rig.view.delegate.fileRequested.connect(lambda pth, ln: calls.append((pth, ln)))
+    assert _click_rect(rig, bid, entry.path_rect)
+    assert calls == [("/proj/src/app.py", 0)]
+    # collapse state must not change on a path click
+    _opt2, entry2 = rig.entry(bid)
+    assert entry2.block.collapsed == entry.block.collapsed
+    # a DIFF header carries the same clickable path
+    dbid = _block_id_by_kind(rig, BlockKind.DIFF)
+    _o, dentry = rig.entry(dbid)
+    assert dentry.path_rect is not None
+    calls.clear()
+    assert _click_rect(rig, dbid, dentry.path_rect)
+    assert calls == [("/proj/src/app.py", 0)]
+
+
+def test_header_toggle_still_works_with_path_link(qapp: QApplication) -> None:
+    rig = _file_rig(qapp)
+    bid = _block_id_by_kind(rig, BlockKind.DIFF)  # large-ish diff: collapsible
+    toggled: list[str] = []
+    rig.view.delegate.set_on_toggle(lambda b: toggled.append(b))
+    _opt, entry = rig.entry(bid)
+    assert entry.header is not None and entry.path_rect is not None
+    header = entry.header
+    left = header.left() + 4  # marker area, well before the path text
+    opt, _e = rig.entry(bid)
+    pos = opt.rect.topLeft() + QPoint(left, header.center().y())
+    event = _mouse(QEvent.Type.MouseButtonPress, pos, Qt.MouseButton.LeftButton)
+    assert rig.view.delegate.editorEvent(
+        event, rig.model, opt, rig.model.index(rig.row_of_block(bid))
+    )  # consumed: card presses never reach the view (no current-index jump)
+    assert toggled == [bid]
+
+
+def test_no_base_dir_means_no_text_links_but_header_chip_keeps_raw(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=FILE_HISTORY)  # no set_base_dir call
+    bid = _block_id_by_kind(rig, BlockKind.TEXT, "src/app.py")
+    _opt, entry = rig.entry(bid)
+    assert entry.anchors == []
+    tbid = _block_id_by_kind(rig, BlockKind.TOOL)
+    _o, tool = rig.entry(tbid)
+    assert tool.path_rect is not None
+    calls: list[tuple[str, int]] = []
+    _ = rig.view.delegate.fileRequested.connect(lambda pth, ln: calls.append((pth, ln)))
+    assert _click_rect(rig, tbid, tool.path_rect)
+    assert calls == [("src/app.py", 0)]  # unresolved without a base dir
+
+
+def test_hover_shows_hand_over_link_and_path(qapp: QApplication) -> None:
+    rig = _file_rig(qapp)
+    bid = _block_id_by_kind(rig, BlockKind.TEXT, "src/app.py")
+    opt, entry = rig.entry(bid)
+    row = rig.row_of_block(bid)
+    idx = rig.model.index(row)
+
+    center = entry.anchors[0][0].center()
+    pos = opt.rect.topLeft() + QPoint(int(center.x()), int(center.y()))
+    _ = rig.view.delegate.editorEvent(_mouse(QEvent.Type.MouseMove, pos), rig.model, opt, idx)
+    assert rig.view.delegate._hover is not None
+    assert rig.view.delegate._hover[2] == "link"
+    assert rig.view.delegate._hover_anchor is not None
+
+    tbid = _block_id_by_kind(rig, BlockKind.TOOL)
+    topt, tool = rig.entry(tbid)
+    assert tool.path_rect is not None
+    ppos = topt.rect.topLeft() + tool.path_rect.center()
+    _ = rig.view.delegate.editorEvent(
+        _mouse(QEvent.Type.MouseMove, ppos),
+        rig.model,
+        topt,
+        rig.model.index(rig.row_of_block(tbid)),
+    )
+    assert rig.view.delegate._hover is not None
+    assert rig.view.delegate._hover[2] == "path"
+
+
+# ------------------------------------------------------ attachment chips (5.4)
+ATTACH_HISTORY: list[dict[str, Any]] = [
+    {
+        "id": "msg_au",
+        "type": "user",
+        "text": "context please",
+        "time": {"created": 5},
+        "files": [
+            {"uri": "file:///srv/src/mod.py?start=8&end=9", "name": "mod.py"},
+            {"uri": "data:text/plain;base64,QkFELURFQlVH", "name": "diagnostics.txt"},
+        ],
+    }
+]
+
+
+def _attach_chips(rig: Rig) -> list[tuple[str, Any]]:
+    chips = []
+    for card in rig.model.cards():
+        for bid, block, _p in iter_blocks(card):
+            if block.kind is BlockKind.ATTACH:
+                chips.append((bid, block))
+    return chips
+
+
+def test_user_attachment_chip_click(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=ATTACH_HISTORY)
+    chips = _attach_chips(rig)
+    assert len(chips) == 2
+    calls: list[tuple[str, int]] = []
+    _ = rig.view.delegate.fileRequested.connect(lambda pth, ln: calls.append((pth, ln)))
+
+    bid, block = chips[0]
+    assert block.refs["abs"] == "/srv/src/mod.py" and block.refs["line"] == 8
+    _opt, entry = rig.entry(bid)
+    assert entry.path_rect is not None  # file:// chip paints its name as a link
+    assert _click_rect(rig, bid, entry.path_rect)
+    assert calls == [("/srv/src/mod.py", 8)]
+
+    bid2, block2 = chips[1]
+    opt2, entry2 = rig.entry(bid2)
+    assert entry2.path_rect is None  # data: chip stays plain text
+    assert block2.refs == {}
+    row2 = rig.row_of_block(bid2)
+    pos = opt2.rect.topLeft() + opt2.rect.bottomLeft() + QPoint(30, -5)
+    consumed = rig.view.delegate.editorEvent(
+        _mouse(QEvent.Type.MouseButtonPress, pos, Qt.MouseButton.LeftButton),
+        rig.model,
+        opt2,
+        rig.model.index(row2),
+    )
+    assert consumed  # press is swallowed so the view never jumps...
+    # ...but a plain chip does nothing: no path_rect, no refs (asserted above)
+    assert calls == [("/srv/src/mod.py", 8)]
+
+
+def test_anchor_outside_first_block_is_clickable(qapp: QApplication) -> None:
+    """Regression (segfault): block.layout() lineForTextPosition is BLOCK-relative;
+    tokens in the 2nd+ block/paragraph used to hit invalid QTextLine objects."""
+    history: list[dict[str, Any]] = [
+        {
+            "id": "msg_multi",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "p", "id": "m"},
+            "finish": "stop",
+            "time": {"created": 30},
+            "content": [
+                {
+                    "type": "text",
+                    "text": "first paragraph about alpha.txt here\n\n"
+                    "second paragraph mentions src/deep.py:7 deep down",
+                },
+                {
+                    "type": "tool",
+                    "id": "call_grep",
+                    "name": "grep",
+                    "executed": True,
+                    "state": {
+                        "status": "completed",
+                        "input": {"pattern": "x"},
+                        "content": [
+                            {"type": "text", "text": "no match for alpha\nbeta.rs:3 matched"}
+                        ],
+                        "metadata": {},
+                    },
+                },
+            ],
+        }
+    ]
+    rig = Rig(qapp, history=history)
+    rig.view.set_base_dir("/proj")
+    calls: list[tuple[str, int]] = []
+    _ = rig.view.delegate.fileRequested.connect(lambda pth, ln: calls.append((pth, ln)))
+
+    tbid = _block_id_by_kind(rig, BlockKind.TEXT, "src/deep.py")
+    _opt, entry = rig.entry(tbid)
+    assert any(h.endswith("src/deep.py?start=7&end=7") for _r, h in entry.anchors)
+    anchor = next((r, h) for r, h in entry.anchors if h.endswith("deep.py?start=7&end=7"))
+    assert _click_rect(rig, tbid, anchor[0])
+    assert calls == [("/proj/src/deep.py", 7)]
+
+    gbid = _block_id_by_kind(rig, BlockKind.TOOL, "beta.rs")
+    _o, gentry = rig.entry(gbid)
+    assert gentry.anchors, "grep output lines (2nd pre block) must be linkified too"
+    target = next((r, h) for r, h in gentry.anchors if h.endswith("beta.rs?start=3&end=3"))
+    assert _click_rect(rig, gbid, target[0])
+    assert calls[-1] == ("/proj/beta.rs", 3)
+
+
+def test_oversized_card_is_capped_and_following_rows_survive(qapp: QApplication) -> None:
+    """Regression: cards taller than QListView's 32767px qint16 row clamp used
+    to get clamped view rects while the delegate painted the full height -
+    highlights/clicks desynchronized for that row and everything below it."""
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from opencode_qt.chat_delegate import MAX_LAY_HEIGHT
+
+    parts = [{"type": "text", "text": "x" * 7900} for _ in range(25)]  # ~1700px each
+    history: list[dict[str, Any]] = [
+        {
+            "id": "msg_fat",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "p", "id": "m"},
+            "finish": "stop",
+            "time": {"created": 10},
+            "content": parts,
+        },
+        {
+            "id": "msg_after",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "p", "id": "m"},
+            "finish": "stop",
+            "time": {"created": 20},
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "t1",
+                    "name": "grep",
+                    "executed": True,
+                    "state": {
+                        "status": "completed",
+                        "input": {},
+                        "content": [{"type": "text", "text": "after card"}],
+                        "metadata": {},
+                    },
+                }
+            ],
+        },
+    ]
+    history.insert(
+        1, {"id": "msg_sep", "type": "user", "text": "separator card", "time": {"created": 15}}
+    )
+    rig = Rig(qapp, history=history)
+    rig.view.show()
+    top = QWidget()
+    top.resize(700, 600)
+    QVBoxLayout(top).addWidget(rig.view)
+    top.show()
+    qapp.processEvents()
+    rig.view.relayout_now()
+    qapp.processEvents()
+
+    fat_row = rig.row_of_block("msg_fat#0")
+    idx = rig.model.index(fat_row)
+    opt = rig.view.item_option(idx)
+    lay = rig.view.delegate.layout_for(idx, opt)
+    assert lay is not None
+    hint = rig.view.delegate.sizeHint(opt, idx)
+    assert lay.height >= MAX_LAY_HEIGHT, "fixture must actually exceed the clamp"
+    assert hint.height() < 32768, "sizeHint must never reach the qint16 clamp"
+    assert lay.entries[-1].block.kind is BlockKind.NOTICE  # truncation notice
+    vr = rig.view.visualRect(idx)
+    assert vr.height() == hint.height()  # view kept the full (capped) height
+
+    after_row = rig.row_of_block("msg_after#0")
+    aidx = rig.model.index(after_row)
+    aopt = rig.view.item_option(aidx)
+    alay = rig.view.delegate.layout_for(aidx, aopt)
+    assert alay is not None
+    assert rig.view.visualRect(aidx).height() == alay.height + 1
+    # the row after the monster must still toggle on its header
+    hdr = next(e.header for e in alay.entries if e.header and e.block.clickable)
+    pos = rig.view.visualRect(aidx).topLeft() + QPoint(hdr.left() + 8, hdr.center().y())
+    opt2 = rig.view.item_option(aidx)
+    toggled: list[str] = []
+    rig.view.delegate.set_on_toggle(lambda b: toggled.append(b))
+    consumed = rig.view.delegate.editorEvent(
+        _mouse(QEvent.Type.MouseButtonPress, pos, Qt.MouseButton.LeftButton),
+        rig.model,
+        opt2,
+        aidx,
+    )
+    assert consumed  # every card press is consumed (no view jump)
+    assert toggled, "header click below the monster card must still toggle"
+
+
+def test_streamed_giant_block_auto_folds_when_finished(rig: Rig) -> None:
+    """Regression (live user report): the collapse default was pinned at a
+    block's first sight - a block that streamed in unfolded kept its
+    unfolded default forever, so finished monster cards stayed huge until
+    app restart. Now a change in the mapper's own preference re-asserts the
+    default; explicit user toggles still win while the mapper's mind stands."""
+    from opencode_qt.cards import TEXT_COLLAPSE_CHARS
+
+    base = {"sessionID": "ses_1", "assistantMessageID": "msg_live", "ordinal": 0}
+    rig.store._on_raw_event(ev("s1", "session.text.started", base))
+    big = "x" * (TEXT_COLLAPSE_CHARS + 50)
+    rig.store._on_raw_event(ev("s2", "session.text.delta", {**base, "delta": big}))
+    rig.controller.sync_now()
+
+    def target_bid() -> str:
+        for card in rig.model.cards():
+            for bid, block, _p in iter_blocks(card):
+                if block.kind == BlockKind.TEXT and len(block.text or "") > TEXT_COLLAPSE_CHARS:
+                    return bid
+        raise AssertionError("streamed text block not found")
+
+    bid = target_bid()
+    live = rig.controller.find_block(bid)
+    assert live is not None and not live.collapsed  # streaming: must stay visible
+
+    rig.store._on_raw_event(ev("s3", "session.text.ended", base))
+    rig.controller.sync_now()
+    done = rig.controller.find_block(bid)
+    assert done is not None and done.collapsed, "finished monster must auto-fold"
+
+    # user re-expand survives subsequent rebuilds while the mapper's mind stands
+    rig.controller.set_collapsed(bid, False)
+    rig.controller.sync_now()
+    again = rig.controller.find_block(bid)
+    assert again is not None and not again.collapsed
+
+
+def test_streaming_row_growth_updates_rect(qapp: QApplication) -> None:
+    """Regression (user report: frame/selection shorter than the card's text,
+    gap growing with item height): a card that grows inside its existing row
+    (streaming deltas, no rowsInserted) keeps re-emitting dataChanged - but
+    QListView only re-queries row sizeHints (DetectSizes) when the emitted
+    roles fall in that branch. DisplayRole/SizeHintRole do NOT, so the row
+    rect froze at the insert-time height while the delegate painted more and
+    more content below the stale frame."""
+    rig = Rig(qapp)
+    # grow the existing assistant card (msg_a1) in place - exactly what a
+    # streaming turn does to the tail row: deltas, no insertions
+    base = {"sessionID": "ses_1", "assistantMessageID": "msg_a1", "ordinal": 9}
+    row = next(
+        (
+            r
+            for r in range(rig.model.rowCount())
+            if (c := rig.model.card_at(r)) and c.id == "msg_a1"
+        ),
+        -1,
+    )
+    assert row >= 0, "assistant card row missing"
+    idx = rig.model.index(row)
+    rig.app.processEvents()
+    h0 = rig.view.visualRect(idx).height()
+
+    # grow ONLY this card's content - no model insertions at all
+    # (keep the new text under TEXT_COLLAPSE_CHARS so it stays unfolded)
+    for i in range(30):
+        rig.store._on_raw_event(
+            ev(f"d{i}", "session.text.delta", {**base, "delta": (f"word {i} " * 40)})
+        )
+    rig.controller.sync_now()
+    for _ in range(6):
+        rig.app.processEvents()
+        QTest.qWait(20)
+
+    opt = rig.view.item_option(idx)
+    lay = rig.view.delegate.layout_for(idx, opt)
+    assert lay is not None
+    h_new = rig.view.visualRect(idx).height()
+    assert h_new > h0, "row height never followed the streaming growth"
+    assert h_new == lay.height + 1, f"stale row rect: view={h_new} delegate={lay.height + 1}"
+
+
+def test_single_canonical_layout_regardless_of_option_width(rig: Rig) -> None:
+    """Regression (user report: frame/selection shorter than painted text by a
+    margin that grows with card height): QListView feeds the delegate three
+    different rect widths - viewport width for sizeHint and mouse events,
+    but viewport-2*spacing for paintEvent. Each width wrapped text
+    differently, so the row was MEASURED with one layout variant, PAINTED
+    with another and CLICK-MAPPED with a third. The delegate now canonicalizes
+    its layout width, so every call site shares one layout object."""
+    from PySide6.QtWidgets import QStyleOptionViewItem
+
+    row = rig.row_of_block("msg_a1#2")
+    idx = rig.model.index(row)
+    base = rig.view.item_option(idx)
+
+    def opt_w(w: int) -> QStyleOptionViewItem:
+        o = QStyleOptionViewItem(base)
+        o.rect = QRect(0, 0, w, 100)
+        return o
+
+    vp = rig.view.viewport().width()
+    wide = rig.view.delegate.layout_for(idx, opt_w(vp + 40))
+    exact = rig.view.delegate.layout_for(idx, opt_w(vp))
+    painted = rig.view.delegate.layout_for(idx, opt_w(vp - 2 * rig.view.spacing()))
+    assert wide is exact is painted, "width variants must collapse to one layout"
+    assert rig.view.delegate.sizeHint(opt_w(vp + 40), idx).height() == (
+        rig.view.delegate.sizeHint(opt_w(vp - 2 * rig.view.spacing()), idx).height()
+    ), "measured row height must not depend on the option width"
+
+
+# ------------------------------------------------- wrapped file-path anchors
+WRAP_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_u1", "type": "user", "text": "hi", "time": {"created": 10}},
+    {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 20, "completed": 30},
+        "content": [
+            {
+                "type": "text",
+                "text": "See docs/super-long-directory/"
+                + "nested_" * 14
+                + "final_folder/module_file.py:42 for the context.",
+            }
+        ],
+    },
+]
+
+
+def test_wrapped_path_anchor_covers_every_visual_line(qapp: QApplication) -> None:
+    """Regression (user report: "clicks on files do not always map"): a long
+    path that the document layout wraps across several visual lines used to
+    get ONE anchor rect covering only its first line - clicks on the wrapped
+    tail hit nothing. Every line the token spans must be clickable."""
+    rig = Rig(qapp, history=WRAP_HISTORY)
+    rig.view.set_base_dir("/proj")
+    # narrow view: the long path must wrap across 2+ lines
+    rig.view.resize(300, 500)
+    rig.view.relayout_now()
+    qapp.processEvents()
+
+    row = rig.model.row_of("msg_a1")
+    idx = rig.model.index(row)
+    opt = rig.option_for(row)
+    lay = rig.view.delegate.layout_for(idx, opt)
+    assert lay is not None
+    hrefs = [href for entry in lay.entries for _r, href in entry.anchors]
+    assert hrefs, "path token must still be linkified"
+    # the wrapped token yields several rects all pointing at the same href
+    same = [r for entry in lay.entries for r, h in entry.anchors if h == hrefs[0]]
+    assert len(same) >= 2, f"wrapped token must expose one rect per line, got {same}"
+
+    # clicking each fragment resolves the SAME file (QTest through the view)
+    from PySide6.QtCore import QPoint
+
+    opened: list[tuple[str, int]] = []
+    _conn = rig.view.delegate.fileRequested.connect(lambda p, ln: opened.append((p, ln)))
+    try:
+        vr = rig.view.visualRect(idx)
+        for i, rect in enumerate(same):
+            opened.clear()
+            pt = vr.topLeft() + QPoint(int(rect.center().x()), int(rect.center().y()))
+            QTest.mouseClick(
+                rig.view.viewport(),
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                pt,
+            )
+            qapp.processEvents()
+            assert opened, f"click on fragment {i} ({rect.toRect()}) must open the file"
+            assert opened[0] == (
+                "/proj/docs/super-long-directory/" + "nested_" * 14 + "final_folder/module_file.py",
+                42,
+            )
+    finally:
+        rig.view.delegate.fileRequested.disconnect(_conn)

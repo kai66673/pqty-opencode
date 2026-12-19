@@ -1,0 +1,654 @@
+# pyright: reportUnannotatedClassAttribute=false
+# pyright: reportUnknownLambdaType=false
+# pyright: reportUnusedCallResult=false
+"""Этап 4 widget tests (offscreen): session switching, prompt send/abort,
+permission bar, sticky scroll, background history loading."""
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fakes import FakeClient, ev, long_history
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QPushButton,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from opencode_qt import (
+    ContextDiagnostic,
+    ContextSelection,
+    OpenCodeChatWidget,
+    OpenCodeSessionStore,
+)
+
+
+class WRig:
+    def __init__(
+        self, app: QApplication, n_messages: int = 40, client: FakeClient | None = None
+    ) -> None:
+        self.app = app
+        self.client = client if client is not None else FakeClient(history=long_history(n_messages))
+        self.store = OpenCodeSessionStore(self.client, directory="/proj")
+        self.widget = OpenCodeChatWidget(self.store)
+        # child widget in a fixed container (offscreen re-grows top-levels)
+        self.window = QWidget()
+        self.window.resize(720, 500)
+        lay = QVBoxLayout(self.window)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.widget)
+        self.window.show()
+        app.processEvents()
+
+    def wait(self, ms: int = 200) -> None:
+        QTest.qWait(ms)
+
+    def wait_until(self, predicate, message: str = "", timeout_ms: int = 3000) -> bool:
+        _ = message
+        """Poll the Qt event loop until predicate() or deadline (anti-flake)."""
+        deadline = timeout_ms // 25 + 1
+        for _ in range(deadline):
+            QTest.qWait(25)
+            if predicate():
+                return True
+        return predicate()
+
+    def open(self, sid: str = "ses_1") -> None:
+        self.widget.set_session(sid, background=False)
+        self.wait(50)
+
+    @property
+    def bar(self):
+        return self.widget.view.verticalScrollBar()
+
+
+@pytest.fixture()
+def wrig(qapp: QApplication) -> Iterator[WRig]:
+    rig = WRig(qapp)
+    yield rig
+    rig.window.deleteLater()
+    _ = qapp.processEvents()
+
+
+# ---------------------------------------------------------------- sessions
+def test_set_session_sync_loads_rows(wrig: WRig) -> None:
+    wrig.open()
+    assert wrig.widget.view.model().rowCount() == 40
+    assert wrig.widget.session_id == "ses_1"
+    assert wrig.widget.combo.currentData() == "ses_1"
+
+
+def test_set_session_background_fetch(qapp: QApplication) -> None:
+    rig = WRig(qapp)
+    try:
+        rig.widget.set_session("ses_1", background=True)
+        for _ in range(20):  # pool worker -> queued signal -> load
+            rig.wait(50)
+            if rig.widget.view.model().rowCount() == 40:
+                break
+        assert rig.widget.view.model().rowCount() == 40
+    finally:
+        rig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_combo_seeds_itself_at_startup(qapp: QApplication) -> None:
+    """Fresh window must populate the combo itself (no sessionListChanged needed)."""
+    wrig = WRig(qapp, client=FakeClient())
+    try:
+        wrig.open()  # auto fallback entry: raw session id
+        assert wrig.wait_until(lambda: wrig.widget.combo.count() >= 2)
+        texts = [wrig.widget.combo.itemText(i) for i in range(wrig.widget.combo.count())]
+        assert "one" in texts and "nine" in texts
+        assert wrig.widget.combo.currentText() == "one"  # ses_1 rendered by title
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_combo_switch_and_new_session(wrig: WRig) -> None:
+    wrig.widget._populate_combo([{"id": "ses_1", "title": "one"}, {"id": "ses_9", "title": "nine"}])
+    assert wrig.widget.combo.count() == 2
+    wrig.widget.combo.setCurrentIndex(1)
+    wrig.widget._on_combo_pick(1)
+    assert wrig.widget.session_id == "ses_9"
+    wrig.widget.new_btn.click()
+    assert wrig.widget.session_id == "ses_new1"
+    assert wrig.client.created  # create_session was called
+
+
+# ---------------------------------------------------------------- send/abort
+def test_send_records_prompt_with_stable_id(wrig: WRig) -> None:
+    wrig.open()
+    wrig.widget.input.setPlainText("hello agent")
+    wrig.widget.send()
+    assert wrig.wait_until(lambda: bool(wrig.client.prompts)), "client.prompt not called"
+    sid, text, kwargs = wrig.client.prompts[0]
+    assert sid == "ses_1" and text == "hello agent"
+    assert str(kwargs["message_id"]).startswith("msg_q")
+    assert wrig.widget.input.toPlainText() == ""
+
+
+def _key(
+    widget,
+    key: Qt.Key,
+    modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+) -> bool:
+    """Feed one key event through the widget's keyPressEvent chain."""
+    text = "\r" if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) else ""
+    event = QKeyEvent(QEvent.Type.KeyPress, key, modifiers, text)
+    return widget.event(event)
+
+
+def test_enter_sends_shift_enter_newline(wrig: WRig) -> None:
+    wrig.open()
+    wrig.widget.input.setPlainText("first line")
+    _key(wrig.widget.input, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    wrig.wait(150)  # background send would have landed by now
+    assert not wrig.client.prompts, "Shift+Enter must not send"
+    _key(wrig.widget.input, Qt.Key.Key_Return)
+    assert wrig.wait_until(lambda: len(wrig.client.prompts) == 1)
+
+
+def test_escape_aborts(wrig: WRig) -> None:
+    wrig.open()
+    _key(wrig.widget.input, Qt.Key.Key_Escape)
+    assert wrig.client.interrupts == [("ses_1", False)]
+
+
+# ------------------------------------------------------ host context attachments
+class _CtxProvider:
+    """Minimal host: one file open, lines [a, b] selected, no diagnostics."""
+
+    def __init__(self, path: str, a: int, b: int) -> None:
+        self._path, self._a, self._b = path, a, b
+
+    def current_file(self) -> str | None:
+        return self._path
+
+    def selection(self) -> ContextSelection | None:
+        return ContextSelection(self._path, self._a, self._b)
+
+    def diagnostics(self) -> list[ContextDiagnostic]:
+        return []
+
+
+def _chips(widget: OpenCodeChatWidget) -> list[QToolButton]:
+    return widget.chips_bar.findChildren(QToolButton)
+
+
+def _cleanup(wrig: WRig, qapp: QApplication) -> None:
+    wrig.window.deleteLater()
+    qapp.processEvents()
+
+
+def test_send_attaches_context_selection(tmp_path: Path, qapp: QApplication) -> None:
+    f = tmp_path / "main.py"
+    _ = f.write_text("1\n2\n3\n", encoding="utf-8")
+    client = FakeClient()
+    wrig = WRig(qapp, client=client)
+    try:
+        wrig.open()
+        wrig.widget.set_context_provider(_CtxProvider(str(f), 2, 3))
+        assert wrig.wait_until(lambda: wrig.widget.chips_bar.isVisible())
+        assert any("main.py:L2-3" in c.text() for c in _chips(wrig.widget))
+        wrig.widget.input.setPlainText("explain")
+        wrig.widget.send()
+        assert wrig.wait_until(lambda: bool(client.prompts)), "prompt not recorded"
+        _sid, _text, kwargs = client.prompts[-1]
+        files = kwargs["files"]
+        assert files is not None
+        assert files[0]["uri"] == f"file://{f}?start=2&end=3"
+        assert files[0]["name"] == "main.py:L2-3"
+    finally:
+        _cleanup(wrig, qapp)
+
+
+def test_chip_toggle_removes_attachment(tmp_path: Path, qapp: QApplication) -> None:
+    f = tmp_path / "mod.py"
+    _ = f.write_text("x\ny\n", encoding="utf-8")
+    client = FakeClient()
+    wrig = WRig(qapp, client=client)
+    try:
+        wrig.open()
+        wrig.widget.set_context_provider(_CtxProvider(str(f), 1, 2))
+        assert wrig.wait_until(lambda: bool(_chips(wrig.widget)))
+        chips = _chips(wrig.widget)
+        assert len(chips) == 1
+        chips[0].click()  # -> unchecked, attachment off for this send
+        assert not wrig.widget.pending_attachments()
+        wrig.widget.input.setPlainText("hi")
+        wrig.widget.send()
+        assert wrig.wait_until(lambda: bool(client.prompts))
+        assert "files" not in client.prompts[-1][2]
+        # re-toggling brings the attachment back
+        _chips(wrig.widget)[0].click()
+        assert wrig.widget.pending_attachments()
+    finally:
+        _cleanup(wrig, qapp)
+
+
+def test_send_failure_surfaces_without_blocking(tmp_path: Path, qapp: QApplication) -> None:
+    client = FakeClient()
+    client.fail_prompt = True
+    wrig = WRig(qapp, client=client)
+    try:
+        wrig.open()
+        wrig.widget.input.setPlainText("boom")
+        wrig.widget.send()
+        # the GUI keeps running (we are pumping) and the error shows up
+        assert wrig.wait_until(
+            lambda: "send failed" in wrig.widget.status_label.text(),
+            timeout_ms=2000,
+        )
+    finally:
+        _cleanup(wrig, qapp)
+
+
+def test_stop_button_reflects_agent_state(wrig: WRig) -> None:
+    wrig.open()
+    assert not wrig.widget.stop_btn.isEnabled()
+    wrig.store._on_raw_event(ev("s1", "session.execution.started", {"sessionID": "ses_1"}))
+    wrig.wait(20)
+    assert wrig.widget.stop_btn.isEnabled()
+    assert "running" in wrig.widget.state_label.text()
+    wrig.widget.stop_btn.click()
+    assert wrig.client.interrupts
+    wrig.store._on_raw_event(ev("s2", "session.execution.succeeded", {"sessionID": "ses_1"}))
+    wrig.wait(20)
+    assert not wrig.widget.stop_btn.isEnabled()
+
+
+# ---------------------------------------------------------------- permissions
+PERM = {
+    "id": "per_1",
+    "sessionID": "ses_1",
+    "action": "bash",
+    "resources": ["ls -la"],
+    "metadata": {},
+    "message": "run ls?",
+}
+
+
+def _ask(wrig: WRig) -> None:
+    wrig.store._on_raw_event(ev("p1", "permission.asked", dict(PERM)))
+    wrig.wait(50)  # bar rebuild is queued via singleShot(0)
+
+
+def test_permission_bar_appears_and_replies(wrig: WRig) -> None:
+    wrig.open()
+    assert not wrig.widget.permissions.isVisible()
+    _ask(wrig)
+    bar = wrig.widget.permissions
+    assert bar.isVisible()
+    buttons = bar.findChildren(QPushButton)
+    assert [b.property("decision") for b in buttons] == ["once", "always", "reject"]
+    label = bar.findChild(QLabel)
+    assert label is not None and "bash" in label.text() and "ls -la" in label.text()
+    buttons[0].click()
+    assert wrig.client.replies == [("ses_1", "per_1", "once")]
+    wrig.wait(50)
+    assert not bar.isVisible()  # optimistic resolve hides the row
+
+
+def test_permission_for_other_session_is_ignored(wrig: WRig) -> None:
+    wrig.open()
+    other = dict(PERM, id="per_x", sessionID="ses_other")
+    wrig.store._on_raw_event(ev("p2", "permission.asked", other))
+    wrig.wait(50)
+    assert not wrig.widget.permissions.isVisible()
+
+
+# ---------------------------------------------------------------- sticky scroll
+def test_sticky_autoscroll_and_badge(wrig: WRig) -> None:
+    wrig.open()
+    bar = wrig.bar
+    assert wrig.wait_until(lambda: bar.maximum() > 0), "history must overflow the viewport"
+    bar.setValue(bar.maximum())
+    assert wrig.wait_until(lambda: bar.value() >= bar.maximum() - 1)
+
+    def enqueue(nid: str) -> None:
+        wrig.store._on_raw_event(
+            ev(
+                nid,
+                "session.inbox.enqueued",
+                {
+                    "sessionID": "ses_1",
+                    "inboxID": f"msg_{nid}",
+                    "item": {"type": "user", "payload": {"text": "new"}},
+                },
+                created=9000,
+            )
+        )
+        wrig.widget._controller.sync_now()
+
+    # pinned: new rows keep the view at the bottom, no badge
+    enqueue("e1")
+    assert wrig.wait_until(lambda: bar.value() >= bar.maximum() - 1)
+    assert not wrig.widget.view._down_btn.isVisible()
+
+    # scrolled up: new rows must NOT yank us down; badge counts them
+    bar.setValue(0)
+    QTest.qWait(25)
+    enqueue("e2")
+    enqueue("e3")
+    badge = wrig.widget.view._down_btn
+    assert wrig.wait_until(
+        lambda: badge.isVisible() and "2" in badge.text(),
+        "jump-down button must appear above new rows",
+    )
+    assert bar.value() <= 10, "unpinned view must stay at the top"
+
+    badge.click()
+    wrig.wait(50)
+    assert bar.value() >= bar.maximum() - 1
+    assert not badge.isVisible()
+
+
+def test_pressing_row_unpins(wrig: WRig) -> None:
+    wrig.open()
+    wrig.wait(100)
+    bar = wrig.bar
+    bar.setValue(bar.maximum())
+    wrig.wait(20)
+    wrig.bar.setValue(0)
+    wrig.wait(20)
+    idx = wrig.widget.view.model().index(0, 0)
+    wrig.widget.view.pressed.emit(idx)
+    wrig.store._on_raw_event(
+        ev(
+            "e9",
+            "session.inbox.enqueued",
+            {
+                "sessionID": "ses_1",
+                "inboxID": "msg_e9",
+                "item": {"type": "user", "payload": {"text": "x"}},
+            },
+            created=9001,
+        )
+    )
+    wrig.widget._controller.sync_now()
+    wrig.wait(50)
+    assert bar.value() <= 10, "pin must survive only while at the bottom"
+
+
+# ---------------------------------------------------- switching regressions
+def test_background_switch_never_touches_rest_on_gui_thread(qapp: QApplication) -> None:
+    """Regression: controller.set_session used to load synchronously, which
+    froze the GUI on big sessions and made the prefetch a second wasted REST."""
+    rig = WRig(qapp, n_messages=60)
+    try:
+        rig.widget.set_session("ses_1")  # background=True by default
+        # immediately: no REST happened yet, no rows yet
+        assert rig.client.message_calls.get("ses_1") is None
+        assert rig.widget.view.model().rowCount() == 0
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 60)
+        QTest.qWait(200)  # give any stray duplicate fetch a chance
+        assert rig.client.message_calls.get("ses_1") == 1, "exactly one history fetch"
+    finally:
+        rig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_switch_streams_and_back(qapp: QApplication) -> None:
+    other = {"id": "msg_b1", "type": "user", "text": "B-ONLY-MESSAGE", "time": {"created": 5}}
+    client = FakeClient(history=long_history(10), child_histories={"ses_b": [other]})
+    rig = WRig(qapp, client=client)
+    try:
+        rig.widget.set_session("ses_1")
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 10)
+
+        # live-stream into session A
+        rig.store._on_raw_event(
+            ev(
+                "x1",
+                "session.step.started",
+                {
+                    "sessionID": "ses_1",
+                    "agent": "build",
+                    "assistantMessageID": "msg_live",
+                    "model": {},
+                },
+            )
+        )
+        rig.store._on_raw_event(
+            ev(
+                "x2",
+                "session.text.delta",
+                {
+                    "sessionID": "ses_1",
+                    "assistantMessageID": "msg_live",
+                    "ordinal": 0,
+                    "delta": "LIVE-MARK",
+                },
+            )
+        )
+        assert rig.wait_until(
+            lambda: any(
+                "LIVE-MARK" in (c.text or "")
+                for card in (rig.widget._controller.model.cards())
+                for c in card.blocks
+            )
+        )
+
+        # switch to B: rows must fully swap, no A residue
+        def b_loaded() -> bool:
+            model = rig.widget._controller.model
+            card = model.card_at(0)
+            return (
+                model.rowCount() == 1
+                and card is not None
+                and (card.blocks[0].text or "").count("B-ONLY-MESSAGE") > 0
+            )
+
+        rig.widget.set_session("ses_b")
+        assert rig.wait_until(b_loaded)
+        # the state label must never show the previous session's state
+        assert rig.widget.state_label.text() == "idle", (
+            f"stale state label: {rig.widget.state_label.text()!r}"
+        )
+
+        # and back: A keeps its streamed content (already-loaded path)
+        rig.widget.set_session("ses_1")
+        assert rig.wait_until(
+            lambda: (
+                rig.widget.view.model().rowCount() == 11
+                and any(
+                    "LIVE-MARK" in (c.text or "")
+                    for card in rig.widget._controller.model.cards()
+                    for c in card.blocks
+                )
+            )
+        )
+    finally:
+        rig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_combo_not_rebuilt_while_popup_open(wrig: WRig) -> None:
+    wrig.widget._populate_combo([{"id": "ses_1", "title": "one"}])
+    before = wrig.widget.combo.count()
+    wrig.widget.combo.showPopup()
+    QTest.qWait(50)
+    assert wrig.widget.combo.view().isVisible(), "popup should be open offscreen"
+    # dirty the list (create_session -> sessionListChanged -> debounce 800ms)
+    wrig.store.create_session(title="z")
+    wrig.wait(400)  # within the debounce+retry window nothing may swap under us
+    assert wrig.widget.combo.count() == before
+    wrig.widget.combo.hidePopup()
+    assert wrig.wait_until(lambda: wrig.widget.combo.findData("ses_new1") >= 0, timeout_ms=3000), (
+        "list must refresh once the popup closes"
+    )
+
+
+def test_events_during_async_window_survive_snapshot(qapp: QApplication) -> None:
+    """Regression: an SSE event landing between switch-init and the prefetched
+    snapshot used to be processed live and then wiped by _apply_history."""
+    client = FakeClient(history=[], fetch_delay=0.4)
+    rig = WRig(qapp, client=client)
+    try:
+        rig.widget.set_session("ses_late")  # background; worker now sleeping
+        # an event for the session arrives while the fetch is in flight
+        rig.store._on_raw_event(
+            ev(
+                "late1",
+                "session.inbox.enqueued",
+                {
+                    "sessionID": "ses_late",
+                    "inboxID": "msg_late",
+                    "item": {"type": "user", "payload": {"text": "ARRIVED-IN-WINDOW"}},
+                },
+                created=777,
+            )
+        )
+        assert rig.wait_until(
+            lambda: (
+                rig.widget.view.model().rowCount() == 1
+                and any(
+                    "ARRIVED-IN-WINDOW" in (c.text or "")
+                    for card in rig.widget._controller.model.cards()
+                    for c in card.blocks
+                )
+            ),
+            timeout_ms=4000,
+        ), "event buffered during the load window must be replayed after it"
+    finally:
+        rig.window.deleteLater()
+        qapp.processEvents()
+
+
+# ---------------------------------------------------------- context meter
+def test_context_meter_in_header(qapp: QApplication) -> None:
+    wrig = WRig(qapp, client=FakeClient())  # default HISTORY carries tokens
+    try:
+        wrig.open()
+        assert wrig.widget.ctx_label.text() == "ctx 640/100k 1%"
+        assert wrig.widget.ctx_bar.value() == 6  # permille
+        assert "prompt input" in wrig.widget.ctx_label.toolTip()
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_context_meter_updates_on_step_ended(qapp: QApplication) -> None:
+    wrig = WRig(qapp, client=FakeClient())
+    try:
+        wrig.open()
+        assert wrig.widget.ctx_label.text() == "ctx 640/100k 1%"
+        wrig.store._on_raw_event(
+            ev(
+                "s1",
+                "session.step.ended",
+                {
+                    "sessionID": "ses_1",
+                    "assistantMessageID": "msg_a1",
+                    "finish": "stop",
+                    "cost": 1.25,
+                    "tokens": {
+                        "input": 200000,
+                        "output": 4000,
+                        "reasoning": 800,
+                        "cache": {"read": 45000, "write": 1000},
+                    },
+                },
+            )
+        )
+        # per-message tokens: 200k + 45k + 1k = 246k vs 100k limit -> overfull,
+        # the bar clamps at full but the text tells the real story
+        assert wrig.wait_until(
+            lambda: wrig.widget.ctx_label.text().startswith("ctx 246k/100k 246%")
+        )
+        assert wrig.widget.ctx_bar.value() == 1000
+        assert wrig.widget.ctx_bar.isVisible()
+        assert "#cf4d45" in wrig.widget.ctx_bar.styleSheet()  # hot bucket
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_context_meter_ignores_cumulative_usage(qapp: QApplication) -> None:
+    """Regression: session-cumulative usage used to wreck the meter (64M)."""
+    wrig = WRig(qapp, client=FakeClient())
+    try:
+        wrig.open()
+        before = wrig.widget.ctx_label.text()
+        wrig.store._on_raw_event(
+            ev(
+                "u2",
+                "session.usage.updated",
+                {
+                    "sessionID": "ses_1",
+                    "cost": 1.25,
+                    "tokens": {
+                        "input": 291643,
+                        "output": 484358,
+                        "reasoning": 0,
+                        "cache": {"read": 63920000, "write": 0},
+                    },
+                },
+            )
+        )
+        wrig.wait(700)  # past the meter debounce; recomputes must be no-ops
+        assert wrig.widget.ctx_label.text() == before
+        assert wrig.widget.ctx_bar.value() == 6
+        cum = wrig.store.session_usage("ses_1")
+        assert cum is not None and cum["tokens"]["cache"]["read"] == 63920000
+        # the session totals only surface in the tooltip, never as fill
+        assert "итог по сессии" in wrig.widget.ctx_label.toolTip()
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_context_meter_unknown_limit_hides_bar(qapp: QApplication) -> None:
+    wrig = WRig(qapp, client=FakeClient())
+    try:
+        wrig.open()
+        rec = wrig.store._record("ses_1", "msg_a1")
+        assert rec is not None
+        rec.model = {"id": "ghost-model"}  # not in FakeClient.list_models
+        wrig.widget._refresh_ctx()
+        assert not wrig.widget.ctx_bar.isVisible()
+        assert wrig.widget.ctx_label.text() == "ctx 640 / ?"
+        assert "неизвестен" in wrig.widget.ctx_label.toolTip()
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()
+
+
+# ------------------------------------------------------------- click-to-open (5.3)
+def test_file_requested_is_relayed_to_the_host(qapp: QApplication) -> None:
+    wrig = WRig(qapp, client=FakeClient())
+    try:
+        wrig.open()
+        got: list[tuple[str, int]] = []
+        wrig.widget.fileRequested.connect(lambda pth, ln: got.append((pth, ln)))
+        wrig.widget.view.fileRequested.emit("/home/x/a.py", 5)
+        assert got == [("/home/x/a.py", 5)]
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_session_directory_flows_into_the_delegate(qapp: QApplication) -> None:
+    client = FakeClient()
+    wrig = WRig(qapp, client=client)  # store.directory == "/proj"
+    try:
+        wrig.open()
+        # ses_1 payload has no location -> fall back to the configured directory
+        assert wrig.wait_until(lambda: wrig.widget.view.delegate.base_dir == "/proj")
+        # once a list with location arrives, it wins
+        wrig.store.adopt_session_list(
+            [{"id": "ses_1", "title": "one", "location": {"directory": "/work/x"}}]
+        )
+        wrig.widget._apply_base_dir(wrig.widget.session_id)
+        assert wrig.widget.view.delegate.base_dir == "/work/x"
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()

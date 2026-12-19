@@ -1,0 +1,92 @@
+# opencode-qt
+
+PySide6-виджет для встраивания OpenCode-агента (V2 HTTP/SSE API) в PySide6-приложение.
+План этапов - в `PLAN.md`; фактические V2-эндпоинты и расхождения с планом - в
+`docs/api-v2-notes.md` (проверено на живом opencode v2.5.1).
+
+## Статус
+
+| Этап | Что готово |
+|---|---|
+| 1. Сеть и Store | `server.py` (discovery shared-сервиса + ManagedServer), `api.py` (REST), `sse.py` (SSEWorker(QThread)), `store.py` (OpenCodeSessionStore: индексы, анти-гонка, reconcile, permissions, агент-стейт) |
+| 2. Маппер | `cards.py`: `build_cards()` - Turn-группировка, BlockNode (TEXT/REASONING/TOOL/DIFF/SUBAGENT/NOTICE), вложенность субагентов |
+| 4. Интерактив | `chat_widget.py`: `OpenCodeChatWidget` - combo сессий, новая сессия, индикатор стейта, Abort, ввод (Enter/Shift+Enter/Esc), permissions-плашка, sticky-scroll «↓ N», фоновый REST через QThreadPool |
+| 3. GUI-слой | `chat_model.py` (CardListModel+iter_blocks), `chat_controller.py` (ревизии, collapse, дебаунс, дифф-синхронизация), `chat_delegate.py` (LRU-кэш QTextDocument, hit-rects, копирование, markdown/Pygments/DIFF), `chat_view.py` (ChatListView + relayout) |
+| 4. UX | частично: API для панели сессий / permissions / abort готовы, GUI - todo |
+| 5. Интеграция | `context.py` (`ChatContextProvider`/`build_attachments`), вложения в send (`files[]`) + полоса чипов с toggle; click-to-open: `fileRequested(path, line)` (линки в TEXT/TOOL, path-чипы TOOL/DIFF, чипы вложений `📎` в USER-карточках); хост `chat_app.py`: док «Файл» (подсветка строки) + provider из выделения вьюера |
+
+## Установка (uv)
+
+```bash
+uv venv && uv sync                   # окружение + пакет в editable-режиме
+uv run pytest                        # тесты (dev-группа подтягивается автоматически)
+```
+
+## Демо (Этап 1+2, без GUI)
+
+```bash
+uv run python -m opencode_qt.demo                          # список сессий + карточки
+uv run python -m opencode_qt.demo --session ses_...        # конкретная сессия
+uv run python -m opencode_qt.demo --children               # + субагенты (уровень 2)
+uv run python -m opencode_qt.demo --new --prompt "2+2?"    # живая отправка + стриминг
+uv run python -m opencode_qt.demo --managed                # поднять свой `opencode serve`
+uv run python -m opencode_qt.demo --gui                    # живое GUI-окно чата (ридер)
+uv run python -m opencode_qt.demo --gui --chat             # интерактивный чат (ввод/сессии)
+uv run python -m opencode_qt.demo --gui --chat --prompt "2+2?"  # + промпт в живую сессию
+QT_QPA_PLATFORM=offscreen uv run python -m opencode_qt.demo \
+    --session ses_... --children --gui --screenshot out.png  # headless-скриншот
+```
+
+Подключение: по умолчанию - discovery shared-сервиса
+(`$XDG_STATE_HOME/opencode/service.json`, Basic-auth логином `opencode`).
+Явный сервер: `--url http://127.0.0.1:PORT --server-password <значение>`.
+
+## Демо-приложение (хост виджета)
+
+Полноценное окно вокруг `OpenCodeChatWidget`: сайдбар сессий, док «Файл»
+(read-only просмотрщик — цель кликов по путям в чате и источник контекста:
+выделенные строки уходят в промпт как `files[]`-вложение), статус-бар
+(SSE, адрес сервера), меню (Ctrl+N новая сессия, Ctrl+R обновить список).
+
+```bash
+uv run opencode-chat                       # последняя сессия + список слева
+uv run opencode-chat --session ses_...     # конкретная сессия
+uv run opencode-chat --managed             # поднять свой `opencode serve`
+```
+
+Класс `ChatDemoWindow` экспортируется из пакета — его можно встроить или
+взять как образец для своего приложения-хоста.
+
+## Тесты, линтинг, типы
+
+```bash
+uv run pytest              # 47 юнит- + offscreen GUI/E2E-тестов
+uv run ruff check .        # линтер (конфиг в pyproject.toml)
+uv run ruff format .       # форматтер (единый стиль)
+uv run basedpyright        # типы (basedpyright, recommended)
+```
+
+## Быстрый старт (как библиотеки)
+
+```python
+from PySide6.QtCore import QCoreApplication
+from opencode_qt import (
+    OpenCodeClient,
+    OpenCodeSessionStore,
+    SSEWorker,
+    discover_service,
+    render_cards,
+)
+
+app = QCoreApplication([])
+info = discover_service()
+client = OpenCodeClient(info)
+store = OpenCodeSessionStore(client, directory="/path/to/project")
+worker = SSEWorker(client.stream_client())
+store.attach_worker(worker)
+worker.start()
+
+store.load_session("ses_...")
+print(render_cards(store.build_cards("ses_...", include_children=True)))
+worker.stop()
+```

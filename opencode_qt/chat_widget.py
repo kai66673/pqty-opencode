@@ -1,0 +1,668 @@
+"""OpenCodeChatWidget - the embeddable interactive chat (Этап 4).
+
+Composition: session header (combo + new session + state + stop),
+:class:`ChatListView`, an inline permission bar (not a modal) and a prompt
+input (Enter sends, Shift+Enter inserts a newline, Esc interrupts). History
+and session lists are fetched on a background thread pool - httpx clients
+are thread-safe, so workers only do REST and hand results back via queued
+Qt signals; all store/model mutation stays on the GUI thread.
+"""
+
+# pyright: reportUnusedCallResult=false
+# (widget.add*/connect/setEnabled-style calls returning values we ignore)
+# pyright: reportUnannotatedClassAttribute=false
+# pyright: reportUnknownLambdaType=false
+
+from __future__ import annotations
+
+import itertools
+import time
+from typing import Any
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .chat_controller import ChatController
+from .chat_view import ChatListView
+from .context import ChatContextProvider, ContextAttachment, ContextPolicy, build_attachments
+from .store import AgentState, OpenCodeSessionStore
+
+
+def _fmt_tokens(n: int) -> str:
+    if n < 1_000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+    return f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".") + "M"
+
+
+_CTX_STYLES = {
+    "normal": "QProgressBar::chunk { background: #3d8ec9; }",
+    "warm": "QProgressBar::chunk { background: #d9a13c; }",
+    "hot": "QProgressBar::chunk { background: #cf4d45; }",
+}
+
+_msg_seq = itertools.count(1)
+
+
+def _new_prompt_id() -> str:
+    """Stable msg_-prefixed id so retried sends stay idempotent."""
+    return f"msg_q{int(time.time() * 1000)}x{next(_msg_seq)}"
+
+
+# ---------------------------------------------------------------- background fetch
+class _FetchSignals(QObject):
+    finished = Signal(str, object, object, object)  # sid, messages, permissions, error
+
+
+class _HistoryTask(QRunnable):
+    """REST only (thread pool); never touches store state."""
+
+    def __init__(self, store: OpenCodeSessionStore, session_id: str) -> None:
+        super().__init__()
+        self._store = store
+        self._sid = session_id
+        self.signals = _FetchSignals()
+
+    def run(self) -> None:
+        try:
+            messages = self._store.client.list_messages(self._sid)
+            permissions = self._store.client.list_permissions(self._sid)
+            error: str | None = None
+        except Exception as exc:
+            messages, permissions, error = None, None, str(exc)
+        self.signals.finished.emit(self._sid, messages, permissions, error)
+
+
+class _ListTask(QRunnable):
+    def __init__(self, store: OpenCodeSessionStore) -> None:
+        super().__init__()
+        self._store = store
+        self.signals = _FetchSignals()
+
+    def run(self) -> None:
+        try:
+            # client only - store state must not be touched from this thread
+            sessions = list(self._store.client.iter_sessions(directory=self._store.directory))
+            error = None
+        except Exception as exc:
+            sessions, error = None, str(exc)
+        self.signals.finished.emit("__list__", sessions, None, error)
+
+
+class _PromptSignals(QObject):
+    finished = Signal(str, str, str)  # sid, message_id, error ("" = ok)
+
+
+class _PromptTask(QRunnable):
+    """POST /prompt on a pool thread: with context attachments the payload
+    (base64 diagnostics etc.) is no longer trivially small, so the GUI
+    thread must not block on it."""
+
+    def __init__(
+        self,
+        store: OpenCodeSessionStore,
+        session_id: str,
+        text: str,
+        message_id: str,
+        files: list[dict[str, object]] | None,
+    ) -> None:
+        super().__init__()
+        self._store = store
+        self._sid = session_id
+        self._text = text
+        self._mid = message_id
+        self._files = files
+        self.signals = _PromptSignals()
+
+    def run(self) -> None:
+        kwargs: dict[str, Any] = {"message_id": self._mid}
+        if self._files:
+            kwargs["files"] = self._files
+        try:
+            self._store.send_prompt(self._sid, self._text, **kwargs)
+            error = ""
+        except Exception as exc:
+            error = str(exc)
+        self.signals.finished.emit(self._sid, self._mid, error)
+
+
+# ---------------------------------------------------------------- input
+class ChatInput(QPlainTextEdit):
+    sendRequested = Signal()
+    abortRequested = Signal()
+
+    def __init__(self, parent: Any | None = None) -> None:
+        super().__init__(parent)
+        self.setPlaceholderText(
+            "Вопрос агенту… Enter — отправить, Shift+Enter — строка, Esc — abort"
+        )
+        self.setFixedHeight(64)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not shift:
+            self.sendRequested.emit()
+            return
+        if key == Qt.Key.Key_Escape:
+            self.abortRequested.emit()
+            return
+        super().keyPressEvent(event)
+
+
+# ---------------------------------------------------------------- permissions bar
+class PermissionsBar(QWidget):
+    """Inline (non-modal) pending permission requests for one session."""
+
+    def __init__(self, store: OpenCodeSessionStore, parent: Any | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._sid: str | None = None
+        self._box = QVBoxLayout(self)
+        self._box.setContentsMargins(6, 4, 6, 4)
+        self._box.setSpacing(4)
+        self.hide()
+
+    def set_session(self, session_id: str | None) -> None:
+        self._sid = session_id
+        self.rebuild()
+
+    @Slot()
+    def notify(self) -> None:
+        QTimer.singleShot(0, self.rebuild)
+
+    def rebuild(self) -> None:
+        while self._box.count():
+            item = self._box.takeAt(0)
+            row = item.widget() if item is not None else None
+            if row is not None:
+                row.deleteLater()
+        requests = self._store.pending_permissions(self._sid) if self._sid else []
+        for req in requests:
+            self._box.addWidget(self._make_row(req))
+        self.setVisible(bool(requests))
+
+    def _make_row(self, req: dict[str, Any]) -> QWidget:
+        row = QWidget(self)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 0, 0, 0)
+        action = str(req.get("action") or "permission")
+        resources = req.get("resources") or req.get("patterns") or []
+        if isinstance(resources, list) and resources:
+            action += ": " + ", ".join(str(r) for r in resources[:4])
+        message = req.get("message")
+        if message:
+            action += f" — {message}"
+        label = QLabel(action, row)
+        label.setWordWrap(True)
+        lay.addWidget(label, 1)
+        rid = str(req.get("id") or "")
+        choices = (("once", "Разрешить"), ("always", "Всегда"), ("reject", "Отклонить"))
+        for decision, text in choices:
+            btn = QPushButton(text, row)
+            btn.setProperty("decision", decision)
+            btn.clicked.connect(lambda _checked=False, r=rid, d=decision: self._reply(r, d))
+            lay.addWidget(btn)
+        return row
+
+    def _reply(self, request_id: str, decision: str) -> None:
+        if self._sid is None or not request_id:
+            return
+        try:
+            self._store.reply_permission(self._sid, request_id, decision)
+        except Exception as exc:
+            self._store.storeError.emit(f"permission reply failed: {exc}")
+
+
+# ---------------------------------------------------------------- the composite
+class OpenCodeChatWidget(QWidget):
+    """Drop-in chat panel bound to a configured :class:`OpenCodeSessionStore`
+    (SSE worker must already be attached)."""
+
+    sessionChanged = Signal(str)
+    #: a path/link inside a card was clicked: (absolute path, 1-based line or 0)
+    fileRequested = Signal(str, int)
+
+    def __init__(
+        self,
+        store: OpenCodeSessionStore,
+        controller: ChatController | None = None,
+        *,
+        parent: Any | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._controller = controller or ChatController(store)
+        self._sid: str | None = None
+        self._pool = QThreadPool.globalInstance()
+        # strong refs: PySide drops the Python wrapper (and its signals
+        # QObject) of a QRunnable once our own refs die, even mid-run
+        self._tasks: set[_HistoryTask | _ListTask | _PromptTask] = set()
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(4)
+
+        self.combo = QComboBox(self)
+        self.combo.setAccessibleName("session-picker")
+        self.combo.setMinimumWidth(220)
+        self.combo.activated.connect(self._on_combo_pick)
+        self.new_btn = QPushButton("Новая", self)
+        self.new_btn.setAccessibleName("new-session")
+        self.new_btn.clicked.connect(self.new_session)
+        self.stop_btn = QPushButton("Abort", self)
+        self.stop_btn.setAccessibleName("abort")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.abort)
+        self.state_label = QLabel("idle", self)
+        self.state_label.setObjectName("agent-state")
+        # context-window meter: fill bar + compact numbers + breakdown tooltip
+        self.ctx_bar = QProgressBar(self)
+        self.ctx_bar.setObjectName("ctx-bar")
+        self.ctx_bar.setRange(0, 1000)  # permille: 0.1% resolution
+        self.ctx_bar.setTextVisible(False)
+        self.ctx_bar.setFixedWidth(90)
+        self.ctx_bar.setFixedHeight(10)
+        self.ctx_bar.setStyleSheet(_CTX_STYLES["normal"])
+        self.ctx_label = QLabel("ctx —", self)
+        self.ctx_label.setObjectName("ctx-label")
+        self._ctx_timer: QTimer = QTimer(self)
+        self._ctx_timer.setSingleShot(True)
+        self._ctx_timer.setInterval(300)
+        _ = self._ctx_timer.timeout.connect(self._refresh_ctx)
+        self.status_label = QLabel("", self)  # transient errors land here
+        self.status_label.setObjectName("chat-status")
+        self.status_label.setWordWrap(False)
+        header = QHBoxLayout()
+        header.setContentsMargins(6, 4, 6, 0)
+        header.addWidget(self.combo, 1)
+        header.addWidget(self.new_btn)
+        header.addWidget(self.stop_btn)
+        header.addWidget(self.ctx_bar)
+        header.addWidget(self.ctx_label)
+        header.addWidget(self.state_label)
+        header.addWidget(self.status_label, 1)
+        root.addLayout(header)
+
+        self.view = ChatListView(self._controller, self)
+        root.addWidget(self.view, 1)
+        # click-to-open (Этап 5.3): delegate -> view -> widget public signal
+        _ = self.view.fileRequested.connect(self.fileRequested.emit)
+
+        self.permissions = PermissionsBar(store, self)
+        _ = store.permissionAsked.connect(self._on_permission_event)
+        _ = store.permissionResolved.connect(lambda _sid, _rid: self.permissions.notify())
+        root.addWidget(self.permissions)
+
+        # host-context chips strip (Этап 5.2): shows the attachments a send
+        # would carry; each chip toggles its attachment off/on for this send
+        self.chips_bar = QFrame(self)
+        self.chips_bar.setObjectName("context-chips")
+        self._chips_lay = QHBoxLayout(self.chips_bar)
+        self._chips_lay.setContentsMargins(8, 2, 8, 2)
+        self._chips_lay.setSpacing(6)
+        self.chips_bar.setVisible(False)
+        root.addWidget(self.chips_bar)
+        self._context_provider: ChatContextProvider | None = None
+        self._context_policy = ContextPolicy()
+        self._chips_off: set[tuple[str, str]] = set()  # (kind, uri) toggled off
+        self._chips_timer = QTimer(self)  # debounce after input edits
+        self._chips_timer.setSingleShot(True)
+        self._chips_timer.setInterval(400)
+        _ = self._chips_timer.timeout.connect(self._refresh_chips)
+        self._chips_poll = QTimer(self)  # host selection can change "silently"
+        self._chips_poll.setInterval(1500)
+        _ = self._chips_poll.timeout.connect(self._refresh_chips)
+
+        self.input = ChatInput(self)
+        self.input.sendRequested.connect(self.send)
+        self.input.abortRequested.connect(self.abort)
+        _ = self.input.textChanged.connect(lambda: self._chips_timer.start())
+        root.addWidget(self.input)
+
+        _ = store.agentStateChanged.connect(self._on_agent_state)
+        # per-message tokens land through step.ended / history -> the model's
+        # messageChanged; session-cumulative usage only refreshes the tooltip.
+        # Debounce so a burst of updates redraws once.
+        _ = store.messageChanged.connect(
+            lambda sid, _mid: self._ctx_timer.start() if sid == self._sid else None
+        )
+        _ = store.usageUpdated.connect(self._on_usage_tick)
+        _ = store.sessionListChanged.connect(lambda: self._list_timer.start())
+        _ = store.storeError.connect(self._show_error)
+
+        # the list refresh is debounced; while the combo popup is open we
+        # never rebuild it (that would eat the user's click mid-select) -
+        # the timer simply re-arms itself until the popup closes
+        self._list_timer: QTimer = QTimer(self)
+        self._list_timer.setSingleShot(True)
+        self._list_timer.setInterval(800)
+        _ = self._list_timer.timeout.connect(lambda: self._refresh_sessions(background=True))
+        # seed the combo at startup: sessionListChanged only fires on
+        # create/delete/rename, so a fresh window would otherwise show just
+        # the fallback id entry for the current session
+        self._list_timer.start()
+
+    # -- session management ------------------------------------------------------
+    @property
+    def session_id(self) -> str | None:
+        return self._sid
+
+    def set_session(self, session_id: str, *, background: bool = True) -> None:
+        if session_id == self._sid:
+            return
+        prev = self._sid
+        self._sid = session_id
+        if prev is not None:
+            self._store.abort_load(prev)  # abandon an in-flight fetch's gating
+        # relative paths in card text resolve against the session's directory
+        self._apply_base_dir(session_id)
+        # background mode: no synchronous REST on the GUI thread; the fetch
+        # task hands us (messages, permissions) and we feed store.load_session
+        self._controller.set_session(session_id, load=not background)
+        self.permissions.set_session(session_id)
+        self._sync_combo(session_id)
+        self.status_label.setText("")
+        # stale state must not linger: store only emits on *transitions*, so
+        # re-read the actual value once the load completes (helpers below)
+        self.state_label.setText("...")
+        self.stop_btn.setEnabled(False)
+        self.sessionChanged.emit(session_id)
+        if background:
+            # gate events from NOW so they cannot race (and be wiped by) the
+            # snapshot the worker thread is about to take
+            self._store.begin_load(session_id)
+            self._spawn(_HistoryTask(self._store, session_id), self._on_history)
+        else:  # synchronous path (tests, embedders that already have the data)
+            self._store.load_session(session_id)
+            self._refresh_state()
+            self._refresh_ctx()
+            self.view.scroll_to_bottom()
+
+    def _spawn(self, task: _HistoryTask | _ListTask | _PromptTask, handler: object) -> None:
+        self._tasks.add(task)
+
+        def _release(*_args: object) -> None:
+            self._tasks.discard(task)
+
+        _ = task.signals.finished.connect(handler)  # queued: receiver is self
+        _ = task.signals.finished.connect(_release)  # housekeeping, direct
+        self._pool.start(task)
+
+    def _on_history(self, sid: str, messages: Any, permissions: Any, error: Any) -> None:
+        if sid != self._sid:  # a newer switch won the race
+            return
+        if error:
+            self._show_error(str(error))
+            return
+        prefetched = (messages, permissions) if messages is not None else None
+        self._store.load_session(sid, prefetched=prefetched)  # type: ignore[arg-type]
+        if self._store.is_loaded(sid):
+            # already loaded before: load_session returns silently (no
+            # historyLoaded), so the controller needs an explicit nudge
+            self._controller.schedule(immediate=True)
+        self._refresh_state()
+        self._refresh_ctx()
+        self.view.scroll_to_bottom()
+
+    # -- context-window meter ---------------------------------------------------
+    def _on_usage_tick(self, session_id: str) -> None:
+        if session_id == self._sid:  # cumulative usage only feeds the tooltip
+            self._ctx_timer.start()
+
+    def _refresh_ctx(self) -> None:
+        stats = self._store.context_stats(self._sid) if self._sid else None
+        if stats is None:
+            self.ctx_label.setText("ctx —")
+            self.ctx_bar.setVisible(True)
+            self.ctx_bar.setValue(0)
+            self.ctx_bar.setToolTip("")
+            self.ctx_label.setToolTip("")
+            return
+        limit = stats.get("limit")
+        used = int(stats.get("used") or 0)
+        if limit:
+            pct = used / limit * 100.0
+            self.ctx_bar.setVisible(True)
+            self.ctx_label.setText(f"ctx {_fmt_tokens(used)}/{_fmt_tokens(limit)} {pct:.0f}%")
+            self.ctx_bar.setValue(min(1000, int(pct * 10)))  # bar clamps, text does not
+            bucket = "hot" if pct >= 90 else "warm" if pct >= 70 else "normal"
+            self.ctx_bar.setStyleSheet(_CTX_STYLES[bucket])
+        else:
+            # unknown model limit: no bar at all (an empty thin frame just
+            # looks like a broken widget)
+            self.ctx_bar.setVisible(False)
+            self.ctx_label.setText(f"ctx {_fmt_tokens(used)} / ?")
+        model = stats.get("model") or "?"
+        cost = stats.get("cost")
+        cost_s = f"${cost:.4f}" if isinstance(cost, (int, float)) else "—"
+        limit_s = f"{limit:,}" if limit else "неизвестен"
+        rows = [
+            f"<tr><td>заполнено контекста</td><td align=right>{used:,}</td></tr>",
+            f"<tr><td>лимит модели</td><td align=right>{limit_s}</td></tr>",
+            f"<tr><td>prompt input</td><td align=right>{stats['input']:,}</td></tr>",
+            f"<tr><td>cache read</td><td align=right>{stats['cache_read']:,}</td></tr>",
+            f"<tr><td>cache write</td><td align=right>{stats['cache_write']:,}</td></tr>",
+            f"<tr><td>вывод (output)</td><td align=right>{stats['output']:,}</td></tr>",
+            f"<tr><td>reasoning</td><td align=right>{stats['reasoning']:,}</td></tr>",
+            f"<tr><td>стоимость хода</td><td align=right>{cost_s}</td></tr>",
+        ]
+        # session-cumulative totals from session.usage.updated (all calls)
+        cum = self._store.session_usage(self._sid or "") if self._sid else None
+        if isinstance(cum, dict):
+            ct = cum.get("tokens") or {}
+            cc = ct.get("cache") or {}
+
+            def _n(v: Any) -> int:
+                return int(v) if isinstance(v, (int, float)) else 0
+
+            ccost = cum.get("cost")
+            cum_cost = f"${ccost:.4f}" if isinstance(ccost, (int, float)) else "—"
+            rows.append(
+                f"<tr><td colspan=2><i>итог по сессии (накоплено):</i></td></tr>"
+                f"<tr><td>input / output</td><td align=right>"
+                f"{_n(ct.get('input')):,} / {_n(ct.get('output')):,}</td></tr>"
+                f"<tr><td>cache read</td><td align=right>{_n(cc.get('read')):,}</td></tr>"
+                f"<tr><td>стоимость сессии</td><td align=right>{cum_cost}</td></tr>"
+            )
+        tip = f"<b>{model}</b><br><table>" + "".join(rows) + "</table>"
+        self.ctx_label.setToolTip(tip)
+        self.ctx_bar.setToolTip(tip)
+
+    def _refresh_state(self) -> None:
+        if self._sid is not None:
+            self._on_agent_state(self._sid, self._store.agent_state(self._sid).value)
+
+    def _refresh_sessions(self, *, background: bool) -> None:
+        if self.combo.view().isVisible():  # popup open: retry after it closes
+            self._list_timer.start()
+            return
+        if not background:
+            self._populate_combo(self._store.refresh_session_list(force=True))
+            self._apply_base_dir(self._sid)
+            return
+        task = _ListTask(self._store)
+        # bound slot on a QObject receiver: auto-connect queues onto the GUI
+        # thread (a bare lambda would run in the worker thread)
+        self._spawn(task, self._on_list)
+
+    @Slot(str, object, object, object)
+    def _on_list(self, _tag: str, sessions: object, _permissions: object, error: object) -> None:
+        if error or not isinstance(sessions, list):
+            if error:
+                self._show_error(f"session list failed: {error}")
+            return
+        payloads = [dict(s) for s in sessions]
+        self._store.adopt_session_list(payloads)  # fuels session_directory()
+        self._apply_base_dir(self._sid)
+        self._populate_combo(payloads)
+
+    def _populate_combo(self, sessions: list[dict[str, Any]]) -> None:
+        current = self._sid
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        for info in sessions:
+            sid = str(info.get("id") or "")
+            title = str(info.get("title") or sid)
+            self.combo.addItem(title, sid)
+        if current:
+            self._sync_combo(current)
+        self.combo.blockSignals(False)
+
+    def _sync_combo(self, session_id: str) -> None:
+        for i in range(self.combo.count()):
+            if self.combo.itemData(i) == session_id:
+                self.combo.setCurrentIndex(i)
+                return
+        self.combo.blockSignals(True)
+        self.combo.addItem(session_id, session_id)
+        self.combo.setCurrentIndex(self.combo.count() - 1)
+        self.combo.blockSignals(False)
+
+    def _on_combo_pick(self, index: int) -> None:
+        sid = self.combo.itemData(index)
+        if isinstance(sid, str):
+            self.set_session(sid)
+
+    def new_session(self) -> None:
+        try:
+            info = self._store.create_session(title="chat widget")
+        except Exception as exc:
+            self._show_error(f"create failed: {exc}")
+            return
+        sid = str(info.get("id") or "")
+        if sid:
+            self.set_session(sid)
+
+    # -- host context (Этап 5.2) --------------------------------------------------
+    def set_context_provider(
+        self, provider: ChatContextProvider | None, *, policy: ContextPolicy | None = None
+    ) -> None:
+        """Give the widget a view of the embedding app (file/selection/diags).
+
+        Passing ``None`` disables the attachment pipeline entirely.
+        """
+        self._context_provider = provider
+        if policy is not None:
+            self._context_policy = policy
+        self._chips_off.clear()
+        if provider is not None:
+            self._chips_poll.start()
+        else:
+            self._chips_poll.stop()
+        self._refresh_chips()
+
+    def pending_attachments(self) -> list[ContextAttachment]:
+        """Attachments the current send would carry (chips minus toggles)."""
+        if self._context_provider is None:
+            return []
+        return [
+            a
+            for a in build_attachments(self._context_provider, self._context_policy)
+            if (a.kind, a.uri) not in self._chips_off
+        ]
+
+    def _apply_base_dir(self, session_id: str | None) -> None:
+        directory = self._store.session_directory(session_id or "") if session_id else None
+        self.view.set_base_dir(directory or self._store.directory)
+
+    def _refresh_chips(self) -> None:
+        while self._chips_lay.count() > 0:
+            item = self._chips_lay.takeAt(0)
+            if item is None:
+                break
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        provider = self._context_provider
+        if provider is None:
+            self.chips_bar.setVisible(False)
+            return
+        attachments = build_attachments(provider, self._context_policy)
+        live = {(a.kind, a.uri) for a in attachments}
+        self._chips_off &= live
+        for a in attachments:
+            key = (a.kind, a.uri)
+            chip = QToolButton(self.chips_bar)
+            chip.setCheckable(True)
+            chip.setChecked(key not in self._chips_off)
+            chip.setText("📎 " + a.name)
+            tip = a.uri if not a.uri.startswith("data:") else "data:text/plain (diagnostics)"
+            chip.setToolTip(f"{a.kind}: {tip}" if len(tip) < 200 else f"{a.kind}: {tip[:80]}…")
+            _ = chip.toggled.connect(lambda on, k=key: self._on_chip_toggled(k, on))
+            self._chips_lay.addWidget(chip)
+        self._chips_lay.addStretch(1)
+        self.chips_bar.setVisible(bool(attachments))
+
+    def _on_chip_toggled(self, key: tuple[str, str], on: bool) -> None:
+        if on:
+            self._chips_off.discard(key)
+        else:
+            self._chips_off.add(key)
+
+    # -- actions ------------------------------------------------------------------
+    def send(self) -> None:
+        text = self.input.toPlainText().strip()
+        if not text or self._sid is None:
+            return
+        mid = _new_prompt_id()
+        pending = self.pending_attachments()
+        files: list[dict[str, object]] | None = (
+            [a.to_prompt_file() for a in pending] if pending else None
+        )
+        self.input.clear()
+        task = _PromptTask(self._store, self._sid, text, mid, files)
+        # bound slot receiver: _spawn queues the finished() signal onto the GUI
+        # thread and keeps a reference until it fires (no GC race)
+        self._spawn(task, self._on_prompt_sent)
+
+    @Slot(str, str, str)
+    def _on_prompt_sent(self, session_id: str, _message_id: str, error: str) -> None:
+        if session_id != self._sid:
+            return
+        if error:
+            self._show_error(f"send failed: {error}")
+
+    def abort(self) -> None:
+        if self._sid is None:
+            return
+        try:
+            self._store.interrupt(self._sid)
+        except Exception as exc:
+            self._show_error(f"abort failed: {exc}")
+
+    # -- signals ------------------------------------------------------------------
+    def _on_permission_event(self, req: dict[str, Any]) -> None:
+        if self._sid is not None and req.get("sessionID") in (self._sid, None):
+            self.permissions.notify()
+
+    def _on_agent_state(self, sid: str, state: str) -> None:
+        if sid != self._sid:
+            return
+        glyph = {
+            AgentState.IDLE.value: "idle",
+            AgentState.RUNNING.value: "running…",
+            AgentState.WAITING_PERMISSION.value: "waiting permission",
+        }
+        self.state_label.setText(glyph.get(state, state))
+        self.stop_btn.setEnabled(state != AgentState.IDLE.value)
+
+    def _show_error(self, message: str) -> None:
+        self.status_label.setText(message)
+        self.status_label.setProperty("error", True)
+        style = self.status_label.style()
+        _ = style.unpolish(self.status_label)
+        _ = style.polish(self.status_label)

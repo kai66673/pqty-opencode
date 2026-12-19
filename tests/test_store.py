@@ -1,0 +1,295 @@
+# pyright: reportPrivateUsage=false
+"""Unit tests for the store's anti-race merge, indexing and state machine.
+
+The store is exercised with a fake client; SSE events are pushed through the
+same entry point the SSE worker uses (``_on_raw_event``).
+"""
+
+import copy
+
+import pytest
+from fakes import (
+    CHILD_HISTORY,
+    CHILD_SESSION,
+    HISTORY,
+    TASK_HISTORY,
+    FakeClient,
+    ev,
+)
+
+from opencode_qt.store import AgentState, OpenCodeSessionStore
+
+
+@pytest.fixture()
+def make_store():
+    def _make(client: FakeClient, directory: str | None = "/proj") -> OpenCodeSessionStore:
+        store = OpenCodeSessionStore(client, directory=directory)
+        client.store = store
+        return store
+
+    return _make
+
+
+def test_history_indexing(make_store):
+    store = make_store(FakeClient())
+    store.load_session("ses_1")
+    messages = store.plain_messages("ses_1")
+    assert [m["id"] for m in messages] == ["msg_u1", "msg_a1"]
+    assistant = messages[1]
+    keys = [c["key"] for c in assistant["content"]]
+    assert keys == ["reasoning:o0", "text:o0", "tool:call_9"]
+
+
+def test_buffered_deltas_do_not_duplicate_snapshot_text(make_store):
+    mid = "msg_a1"
+    buffered = [
+        # delta for text part already fully present in the snapshot -> skip
+        ev(
+            "evt_1",
+            "session.text.delta",
+            {"sessionID": "ses_1", "assistantMessageID": mid, "ordinal": 0, "delta": "C"},
+        ),
+        # duplicate delivery -> dropped by the LRU event-id index
+        ev(
+            "evt_1",
+            "session.text.delta",
+            {"sessionID": "ses_1", "assistantMessageID": mid, "ordinal": 0, "delta": "C"},
+        ),
+        # new part beyond the snapshot -> applied
+        ev(
+            "evt_2",
+            "session.text.delta",
+            {"sessionID": "ses_1", "assistantMessageID": mid, "ordinal": 1, "delta": "X"},
+        ),
+    ]
+    store = make_store(FakeClient(during_fetch_events=buffered))
+    store.load_session("ses_1")
+    assistant = next(m for m in store.plain_messages("ses_1") if m["id"] == mid)
+    texts = {c["key"]: c["text"] for c in assistant["content"] if c["kind"] == "text"}
+    assert texts == {"text:o0": "AB", "text:o1": "X"}  # 'C' never appended
+
+
+def test_step_end_reconciles_authoritative_message(make_store):
+    reconciled = copy.deepcopy(HISTORY[1])
+    reconciled["content"][1]["text"] = "ABCD"  # server truth
+    client = FakeClient(message_map={"msg_a1": reconciled})
+    store = make_store(client)
+    store.load_session("ses_1")
+    store._on_raw_event(
+        ev(
+            "evt_9",
+            "session.step.ended",
+            {
+                "sessionID": "ses_1",
+                "assistantMessageID": "msg_a1",
+                "finish": "stop",
+                "cost": 0.0,
+                "tokens": {
+                    "input": 0,
+                    "output": 0,
+                    "reasoning": 0,
+                    "cache": {"read": 0, "write": 0},
+                },
+            },
+        )
+    )
+    assistant = next(m for m in store.plain_messages("ses_1") if m["id"] == "msg_a1")
+    text = next(c for c in assistant["content"] if c["key"] == "text:o0")
+    assert text["text"] == "ABCD"  # replaced, not appended
+    assert assistant["finish"] == "stop"
+
+
+def test_tool_lifecycle_streaming_to_completed(make_store):
+    store = make_store(FakeClient())
+    base = {"sessionID": "ses_2", "assistantMessageID": "msg_new", "id": "call_1"}
+    store._on_raw_event(
+        ev(
+            "e1",
+            "session.step.started",
+            {**base, "agent": "build", "model": {"providerID": "p", "id": "m"}, "started": 1},
+        )
+    )
+    store._on_raw_event(ev("e2", "session.tool.input.started", {**base, "name": "bash"}))
+    store._on_raw_event(ev("e3", "session.tool.input.ended", {**base, "text": '{"command": "ls"}'}))
+    store._on_raw_event(
+        ev(
+            "e4",
+            "session.tool.success",
+            {
+                **base,
+                "content": [{"type": "text", "text": "out!"}],
+                "executed": True,
+                "metadata": {},
+            },
+        )
+    )
+    messages = store.plain_messages("ses_2")
+    tool = next(c for c in messages[0]["content"] if c["kind"] == "tool")
+    assert tool["tool_name"] == "bash"
+    assert tool["status"] == "completed"
+    assert tool["input"] == {"command": "ls"}
+    assert tool["output"] == "out!"
+
+
+def test_agent_state_machine_and_permissions(make_store):
+    perm = {
+        "id": "per_1",
+        "sessionID": "ses_3",
+        "action": "bash",
+        "resources": ["ls"],
+        "metadata": {},
+        "message": "run ls?",
+    }
+    store = make_store(FakeClient(permissions=[perm]))
+    store.load_session("ses_3")
+    assert store.agent_state("ses_3") == AgentState.WAITING_PERMISSION
+    assert [p["id"] for p in store.pending_permissions("ses_3")] == ["per_1"]
+    # history load must not have happened *without* fetching permissions:
+    store._on_raw_event(ev("e5", "session.execution.started", {"sessionID": "ses_3"}))
+    assert store.agent_state("ses_3") == AgentState.WAITING_PERMISSION
+    store._on_raw_event(
+        ev("e6", "permission.replied", {"sessionID": "ses_3", "id": "per_1", "decision": "once"})
+    )
+    assert store.agent_state("ses_3") == AgentState.RUNNING
+    store._on_raw_event(ev("e7", "session.execution.succeeded", {"sessionID": "ses_3"}))
+    assert store.agent_state("ses_3") == AgentState.IDLE
+
+
+def test_inbox_user_message_shows_as_pending(make_store):
+    store = make_store(FakeClient())
+    store._on_raw_event(
+        ev(
+            "e1",
+            "session.inbox.enqueued",
+            {
+                "sessionID": "ses_4",
+                "inboxID": "msg_u9",
+                "item": {"type": "user", "payload": {"text": "later?"}},
+            },
+            created=99,
+        )
+    )
+    messages = store.plain_messages("ses_4")
+    assert messages and messages[-1]["text"] == "later?" and messages[-1]["pending"]
+
+
+def test_duplicate_event_ids_are_dropped(make_store):
+    store = make_store(FakeClient())
+    event = ev(
+        "dup_1",
+        "session.text.delta",
+        {"sessionID": "ses_5", "assistantMessageID": "msg_x", "ordinal": 0, "delta": "Z"},
+    )
+    store._on_raw_event(copy.deepcopy(event))
+    store._on_raw_event(copy.deepcopy(event))
+    text = store.plain_messages("ses_5")[0]["content"][0]
+    assert text["text"] == "Z"
+
+
+def test_subagent_card_caches(make_store):
+    client = FakeClient(
+        history=TASK_HISTORY,
+        child_sessions={"ses_1": [CHILD_SESSION]},
+        child_histories={"ses_c1": CHILD_HISTORY},
+    )
+    store = make_store(client)
+    store.load_session("ses_1")
+
+    def subagent_blocks(cards):
+        return [b for card in cards for b in card.blocks if b.kind.value == "subagent"]
+
+    cards1 = store.build_cards("ses_1", include_children=True)
+    subs1 = subagent_blocks(cards1)
+    assert subs1 and subs1[0].children, "child cards must nest under the task tool"
+    assert client.message_calls.get("ses_c1") == 1 and client.child_calls.get("ses_1") == 1
+
+    cards2 = store.build_cards("ses_1", include_children=True)
+    subs2 = subagent_blocks(cards2)
+    assert [b.text for b in subs2[0].children] == [b.text for b in subs1[0].children]
+    # raw-history + child-list caches: no new REST calls
+    assert client.message_calls.get("ses_c1") == 1
+    assert client.child_calls.get("ses_1") == 1
+
+    # child starts streaming live -> local records merge with the snapshot,
+    # still without re-fetching over REST
+    store._on_raw_event(
+        ev(
+            "e7",
+            "session.step.started",
+            {
+                "sessionID": "ses_c1",
+                "agent": "explore",
+                "assistantMessageID": "msg_c2",
+                "model": {},
+            },
+        )
+    )
+    store._on_raw_event(
+        ev(
+            "e8",
+            "session.text.delta",
+            {"sessionID": "ses_c1", "assistantMessageID": "msg_c2", "ordinal": 0, "delta": "live!"},
+        )
+    )
+    cards3 = store.build_cards("ses_1", include_children=True)
+    texts = [b.text for b in subagent_blocks(cards3)[0].children]
+    assert any("child says hi" in x for x in texts)
+    assert any("live!" in x for x in texts)
+    assert client.message_calls.get("ses_c1") == 1
+
+    # a session-list dirty event invalidates the caches
+    store._on_raw_event(ev("e9", "session.deleted", {"info": {"id": "ses_other"}}))
+    store.build_cards("ses_1", include_children=True)
+    assert client.child_calls.get("ses_1") == 2
+
+
+def test_session_directory_and_adopt(make_store) -> None:
+    store = make_store(FakeClient())
+    assert store.session_directory("ses_1") is None  # no cache yet
+    store.adopt_session_list(
+        [
+            {"id": "ses_1", "location": {"directory": "/work/x"}},
+            {"id": "ses_9"},
+        ]
+    )
+    assert store.session_directory("ses_1") == "/work/x"
+    assert store.session_directory("ses_9") is None
+    assert store.session_directory("missing") is None
+
+
+def test_context_stats(make_store):
+    store = make_store(FakeClient())
+    store.load_session("ses_1")
+    stats = store.context_stats("ses_1")
+    assert stats is not None
+    assert stats["used"] == 120 + 500 + 20  # input + cache read + cache write
+    assert stats["limit"] == 100000
+    assert stats["model"] == "fake-model"
+    assert stats["reasoning"] == 10 and stats["cost"] == 0.02
+    # session-cumulative usage must NOT fold into per-message context stats:
+    # `session.usage.updated` totals every LLM call, so stamping it onto the
+    # last record produced the "ctx 64M" nonsense against a 262k window.
+    store._on_raw_event(
+        ev(
+            "u1",
+            "session.usage.updated",
+            {
+                "sessionID": "ses_1",
+                "cost": 0.5,
+                "tokens": {
+                    "input": 40000,
+                    "output": 900,
+                    "reasoning": 100,
+                    "cache": {"read": 60000, "write": 0},
+                },
+            },
+        )
+    )
+    stats2 = store.context_stats("ses_1")
+    assert stats2 is not None and stats2["used"] == 640 and stats2["limit"] == 100000
+    cum = store.session_usage("ses_1")
+    assert cum is not None and cum["cost"] == 0.5
+    assert cum["tokens"]["input"] == 40000
+    assert cum["tokens"]["cache"]["read"] == 60000
+    assert store.session_usage("ses_none") is None
+    assert store.context_stats("ses_none") is None

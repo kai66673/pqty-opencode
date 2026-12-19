@@ -1,0 +1,1016 @@
+# markdown ships no type stubs (runtime dependency, types irrelevant here):
+# pyright: reportMissingModuleSource=false
+
+"""RecursiveCardDelegate - paints a card's ``BlockNode`` tree (Этап 3).
+
+Layout model: each block renders as an optional header row (collapse marker,
+title, status chip, copy icon) plus a body drawn from a per-block
+``QTextDocument`` (markdown + Pygments for TEXT, colored ``+/-`` lines for
+DIFF, monospace preformatted for TOOL/REASONING). Collapsed blocks show the
+header only; SUBAGENT children are indented recursively.
+
+All geometry and documents are computed once per
+``(card_id, revision, width)`` and kept in an LRU (200 entries) - sizeHint,
+paint and hit-testing all reuse the same cached entry, so a 500-card list
+scrolls smoothly and header rects are already known when a click arrives.
+
+The delegate owns no state: header clicks go through the controller's
+``toggle_collapse``; hover is only visual (redrawn from the same cache).
+"""
+
+from __future__ import annotations
+
+import html as html_mod
+import os
+import re
+import sys
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+from urllib.parse import quote
+
+import markdown
+from PySide6.QtCore import (
+    QEvent,
+    QModelIndex,
+    QPersistentModelIndex,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QMouseEvent,
+    QPainter,
+    QPalette,
+    QPen,
+    QTextDocument,
+    QTextLine,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QListView,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+)
+
+from .cards import BlockKind, BlockNode, MessageCard, parse_file_href
+from .chat_model import CardRole, RevisionRole, iter_blocks
+
+CACHE_LIMIT = 200
+#: env-gated press tracing (OPENCODE_QT_DEBUG=1)
+_DEBUG_PRESS = bool(os.environ.get("OPENCODE_QT_DEBUG"))
+#: hard ceiling for one card's layout height. QListView (TopToBottom flow)
+#: accumulates per-row line heights in a qint16: a row taller than 32767 px
+#: gets its view rect clamped while the delegate keeps painting the full
+#: height - highlights, clicks and everything below then desynchronize.
+#: Everything past the budget is replaced by one truncation notice.
+MAX_LAY_HEIGHT = 30000
+TRUNC_RESERVE = 160
+CARD_PAD_X = 14
+CARD_PAD_TOP = 10
+CARD_PAD_BOTTOM = 10
+INDENT = 18
+BLOCK_GAP = 8
+HEADER_PAD = 3
+MARKER_W = 16
+COPY_W = 18
+
+#: block kinds that render their ``text`` as a body region
+_BODY_KINDS = (
+    BlockKind.TEXT,
+    BlockKind.REASONING,
+    BlockKind.TOOL,
+    BlockKind.DIFF,
+    BlockKind.NOTICE,
+)
+#: block kinds whose header carries the copy icon
+_COPY_KINDS = (BlockKind.REASONING, BlockKind.TOOL, BlockKind.DIFF, BlockKind.NOTICE)
+
+# ------------------------------------------------------------- path links (5.3)
+_PATH_EXTS = (
+    "py|js|jsx|ts|tsx|mts|cts|rs|go|java|kt|kts|c|cc|cpp|cxx|h|hpp|cs|rb|php|swift|"
+    "sh|bash|zsh|fish|ps1|bat|sql|md|rst|txt|json|jsonc|json5|ya?ml|toml|ini|cfg|"
+    "conf|env|qml|qrc|ui|pro|pri|cmake|gradle|xml|html|css|scss|svg|patch|diff|lock"
+)
+#: ``src/app.py:42`` style tokens; bare names need a real word boundary before them
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![\w./-])((?:[\w.-]+/)*[\w-]+\.(?:" + _PATH_EXTS + r"))(?::(\d+))?(?![\w./-])"
+)
+#: split html into (text | tag) pieces; whole anchors are treated as tags so
+#: their display text is never re-linked
+_HTML_SPLIT_RE = re.compile(r"(<a\b[^>]*>.*?</a>|<[^>]*>)")
+
+
+def linkify_paths(html: str, base_dir: str | None, color: str) -> tuple[str, list[tuple[str, str]]]:
+    """Wrap ``path[:line]`` tokens in ``file://`` anchors (Qt rich-text safe).
+
+    Returns the augmented html plus the ``(display_token, href)`` pairs in
+    document order - the delegate maps those to rects for hit-testing without
+    re-reading char formats.
+    """
+    if not base_dir:
+        return html, []
+    anchors: list[tuple[str, str]] = []
+
+    def _sub(match: re.Match[str]) -> str:
+        token, line = match.group(1), match.group(2)
+        display = match.group(0)  # includes the ":line" suffix
+        abspath = (
+            token if token.startswith("/") else os.path.normpath(os.path.join(base_dir, token))
+        )
+        href = "file://" + quote(abspath)
+        if line:
+            href += f"?start={line}&end={line}"
+        anchors.append((display, href))
+        return f'<a href="{href}" style="text-decoration:none; color:{color}">{display}</a>'
+
+    out: list[str] = []
+    for piece in _HTML_SPLIT_RE.split(html):
+        if piece.startswith("<"):
+            out.append(piece)
+        else:
+            out.append(_PATH_TOKEN_RE.sub(_sub, piece))
+    return "".join(out), anchors
+
+
+def _cursor_x(line: QTextLine, local_char: int) -> float:
+    point = line.cursorToX(local_char)  # stub type is object; runtime tuple/QPointF
+    if isinstance(point, tuple) and point:
+        first = point[0]
+        if isinstance(first, (int, float)):
+            return float(first)
+    x_attr = getattr(point, "x", None)
+    if callable(x_attr):
+        value = x_attr()
+        if isinstance(value, (int, float)):
+            return float(value)
+    return 0.0
+
+
+def _token_rects(doc: QTextDocument, pos: int, length: int) -> list[QRectF]:
+    """Visual rects covering ``doc[pos : pos+length]`` in document coordinates.
+
+    A token the layout wrapped across several lines occupies one rect *per
+    visual line*: a single bounding box would either miss the wrapped tail
+    (clicks on it hit nothing) or swallow the unrelated text sitting between
+    the first and the last line (clicks open the wrong file). So emit one
+    rect per line the token spans.
+
+    NOTE: the layout from ``block.layout()`` numbers positions *relative to the
+    block* (its lines report block-relative textStart); passing document-
+    absolute positions yields invalid QTextLine objects - and calling methods
+    on those segfaults. Convert everything to block-relative first.
+    """
+    block = doc.findBlock(pos)
+    if not block.isValid():
+        return []
+    layout = block.layout()
+    if layout is None or layout.lineCount() == 0:  # pyright: ignore[reportUnnecessaryComparison] - stubs lie
+        return []
+    block_rect = doc.documentLayout().blockBoundingRect(block)
+    base = block.position()
+    start_rel = pos - base
+    end_rel = pos + length - base  # exclusive
+    first = layout.lineForTextPosition(start_rel)
+    if not first.isValid():
+        return []
+    out: list[QRectF] = []
+    line_no = first.lineNumber()
+    while line_no < layout.lineCount():
+        line = layout.lineAt(line_no)
+        if not line.isValid():
+            break
+        ls, le = line.textStart(), line.textStart() + line.textLength()
+        seg_start = max(start_rel, ls)
+        seg_end = min(end_rel, le)
+        if seg_end > seg_start:
+            # NOTE: cursorToX takes positions relative to the BLOCK LAYOUT
+            # start (same scale as line.textStart()), *not* line-relative
+            # offsets - it clamps itself to the line's range. Passing
+            # off-the-line-start offsets makes every continuation line
+            # collapse to x=0 (degenerate 1px rects, clicks miss).
+            x1 = _cursor_x(line, seg_start)
+            x2 = _cursor_x(line, seg_end)
+            if x2 < x1:  # trailing whitespace after the line's text range
+                x2 = line.x() + line.width()
+            out.append(
+                QRectF(
+                    block_rect.x() + line.x() + x1,
+                    block_rect.y() + line.y(),
+                    max(1.0, x2 - x1),
+                    float(line.height()),
+                )
+            )
+        if end_rel <= le:
+            break
+        line_no += 1
+    return out
+
+
+def _anchor_rects(doc: QTextDocument, pairs: list[tuple[str, str]]) -> list[tuple[QRectF, str]]:
+    """Locate each linkified token inside the laid-out document (in order)."""
+    _ = doc.documentLayout()  # force block layouts to exist
+    out: list[tuple[QRectF, str]] = []
+    search_from: dict[str, int] = {}
+    for token, href in pairs:
+        cursor = doc.find(token, search_from.get(token, 0))
+        if cursor.isNull():
+            continue
+        # NOTE: after find() the cursor's position() is the END of the match;
+        # the match start is anchor()/selectionStart(). Measuring from
+        # position() would build rects for the text *after* the token.
+        start = cursor.selectionStart()
+        search_from[token] = cursor.position() + 1
+        for rect in _token_rects(doc, start, len(token)):
+            out.append((rect, href))
+    return out
+
+
+# codehilite/Pygments style per palette flavour: the light colors of the
+# default style are invisible on dark cards, so dark themes get a dark style
+_MD_STYLES = {False: "default", True: "native"}
+_MD_INSTANCES: dict[bool, markdown.Markdown] = {}
+
+
+def _markdown_for(dark: bool) -> markdown.Markdown:
+    md = _MD_INSTANCES.get(dark)
+    if md is None:
+        md = markdown.Markdown(
+            extensions=["fenced_code", "codehilite", "tables", "sane_lists"],
+            extension_configs={
+                "codehilite": {
+                    "noclasses": True,
+                    "guess_lang": False,
+                    "pygments_style": _MD_STYLES[dark],
+                }
+            },
+        )
+        _MD_INSTANCES[dark] = md
+    return md
+
+
+_COLOR_SPAN_RE = re.compile(r'<span style="[^"]*?color:\s*(#[0-9A-Fa-f]{3,8})[^"]*"')
+_BARE_SPAN_RE = re.compile(r"<span([^>]*)>")
+_DIFF_COLORS = {"+": "#1a7f37", "-": "#cf222e", "@": "#8250df"}
+_DIFF_COLORS_DARK = {"+": "#3fb950", "-": "#f85149", "@": "#d2a8ff"}
+
+
+def markdown_to_qthtml(text: str, dark: bool = False) -> str:
+    """markdown -> Qt rich-text subset (inline Pygments colors as <font>)."""
+    md = _markdown_for(dark)
+    _ = md.reset()
+    body = md.convert(text)
+    body = _COLOR_SPAN_RE.sub(lambda m: '<font color="' + m.group(1) + '">', body)
+    # any spans left over (Pygments emits bare <span> markers): plain <font>
+    body = _BARE_SPAN_RE.sub(lambda m: "<font" + m.group(1) + ">", body)
+    body = body.replace("</span>", "</font>")
+    body = body.replace("<pre", '<pre style="font-family:monospace; white-space:pre-wrap"')
+    return body
+
+
+def diff_to_qthtml(text: str, dark: bool = False) -> str:
+    """unified diff -> <pre> with per-line colors (no Pygments, cheap)."""
+    colors = _DIFF_COLORS_DARK if dark else _DIFF_COLORS
+    lines: list[str] = []
+    for line in text.splitlines():
+        safe = html_mod.escape(line.replace("\t", "    ")) or "&nbsp;"
+        color = colors.get(line[:1])
+        lines.append(f'<font color="{color}">{safe}</font>' if color else safe)
+    return '<pre style="font-family:monospace; white-space:pre-wrap">' + "\n".join(lines) + "</pre>"
+
+
+def escaped_pre(text: str, extra_style: str = "") -> str:
+    # pre-wrap: long single-line payloads (JSON tool input, reasoning) must
+    # wrap to the column instead of being clipped at the card edge
+    style = "font-family:monospace; white-space:pre-wrap; " + extra_style
+    return (
+        '<pre style="'
+        + style.strip()
+        + '">'
+        + html_mod.escape(text.replace("\t", "    "))
+        + "</pre>"
+    )
+
+
+def _mix(a: QColor, b: QColor, t: float) -> QColor:
+    return QColor(
+        int(a.red() + (b.red() - a.red()) * t),
+        int(a.green() + (b.green() - a.green()) * t),
+        int(a.blue() + (b.blue() - a.blue()) * t),
+    )
+
+
+@dataclass
+class _Entry:
+    """One block's cached geometry (coordinates are card/item-relative)."""
+
+    block_id: str
+    block: BlockNode
+    header: QRect | None
+    copy_rect: QRect | None
+    body_rect: QRect | None
+    doc: QTextDocument | None
+    # clickable link regions inside the body (doc coords pre-offset; stored in
+    # card-relative coords already translated by body_rect at build time)
+    anchors: list[tuple[QRectF, str]] = field(default_factory=list)
+    path_rect: QRect | None = None  # clickable path text inside the header
+
+
+@dataclass
+class _Layout:
+    card_id: str
+    head_text: str
+    head_rect: QRect
+    entries: list[_Entry]
+    height: int
+    fill: QColor | None
+
+
+class RecursiveCardDelegate(QStyledItemDelegate):
+    #: a file path under the cursor was clicked: (absolute path, 1-based line or 0)
+    fileRequested: Signal = Signal(str, int)
+
+    def __init__(
+        self,
+        on_toggle: Callable[[str], None] | None = None,
+        parent: Any | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_toggle: Callable[[str], None] | None = on_toggle
+        #: session directory used to resolve relative paths found in text
+        self._base_dir: str | None = None
+        # (card id, revision, layout width, dark palette flag)
+        self._cache: OrderedDict[tuple[str, int, int, bool], _Layout] = OrderedDict()
+        self._base: QFont | None = None
+        self._mono: QFont | None = None
+        self._small: QFont | None = None
+        self._hover: tuple[str, str, str] | None = None  # card, block, part
+        self._hover_rect: QRect | None = None
+        self._hover_anchor: QRectF | None = None  # body link rect under the cursor
+
+    # -- cache management ------------------------------------------------------
+    def clear_cache(self) -> None:
+        """Drop all layouts (call before re-flowing after a width change)."""
+        self._cache.clear()
+
+    def set_on_toggle(self, callback: Callable[[str], None] | None) -> None:
+        self._on_toggle = callback
+
+    def set_base_dir(self, base_dir: str | None) -> None:
+        """Session directory for relative-path links (re-layouts on change)."""
+        if base_dir == self._base_dir:
+            return
+        self._base_dir = base_dir
+        self.clear_cache()
+
+    @property
+    def base_dir(self) -> str | None:
+        return self._base_dir
+
+    # -- Qt overrides -----------------------------------------------------------
+    def sizeHint(
+        self,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> QSize:
+        lay = self.layout_for(index, option)
+        if lay is None:
+            return QSize(0, 0)
+        return QSize(max(64, option.rect.width()), lay.height + 1)
+
+    # -- layout cache -----------------------------------------------------------
+    def _effective_width(self, option: QStyleOptionViewItem) -> int:
+        """One canonical layout width for every call site.
+
+        QListView feeds different rect widths to the delegate depending on
+        the path: sizeHint/layout gets the viewport width (734), paintEvent
+        clamps to ``max(vp, contents) - 2*spacing`` (722), mouse events get
+        the visualRect width again. If the layout width varied, each call
+        site got its own wrapping, height and entry positions for the same
+        card - the row rect then measures one variant while another is
+        painted (selection/frame shorter/taller than the visible text, gap
+        growing with content) and a third variant answered click hit-tests.
+        So: cap everything at the paint convention.
+        """
+        width = option.rect.width()
+        view = self.parent()
+        if isinstance(view, QListView):
+            vp = view.viewport().width()
+            if vp > 0:
+                cap = max(120, vp - 2 * view.spacing())
+                if width <= 0 or width > cap:
+                    return cap
+        return max(120, width)
+
+    def layout_for(
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        option: QStyleOptionViewItem,
+    ) -> _Layout | None:
+        card = index.data(CardRole)
+        if not isinstance(card, MessageCard):
+            return None
+        width = self._effective_width(option)
+        dark = self._is_dark(option)
+        key = (card.id, int(index.data(RevisionRole) or 0), width, dark)
+        lay = self._cache.get(key)
+        if lay is None:
+            lay = self._build_layout(card, option, width)
+            self._cache[key] = lay
+            while len(self._cache) > CACHE_LIMIT:
+                _ = self._cache.popitem(last=False)
+        else:
+            self._cache.move_to_end(key)
+        return lay
+
+    def _build_layout(self, card: MessageCard, option: QStyleOptionViewItem, width: int) -> _Layout:
+        self._ensure_fonts(option)
+        fm = option.fontMetrics
+        small = QFontMetrics(self._small) if self._small is not None else fm
+        entries: list[_Entry] = []
+        y = CARD_PAD_TOP
+        head_rect = QRect(CARD_PAD_X, y, width - 2 * CARD_PAD_X, small.height() + 2)
+        y += head_rect.height() + 4
+        skip_depth: int | None = None
+        truncated = False
+        for bid, block, path in iter_blocks(card):
+            depth = len(path) - 1
+            if skip_depth is not None:
+                if depth > skip_depth:
+                    continue
+                skip_depth = None
+            if y > MAX_LAY_HEIGHT:
+                truncated = True
+                break
+            x = CARD_PAD_X + depth * INDENT
+            body_like = block.kind in _BODY_KINDS and bool(block.text)
+            collapsed_eff = bool(block.collapsed and block.clickable)
+            show_header = bool(block.clickable or block.title or block.status)
+
+            header: QRect | None = None
+            copy_rect: QRect | None = None
+            path_rect: QRect | None = None
+            entry_index: int | None = None
+            if show_header:
+                header = QRect(x, y, width - CARD_PAD_X - x, fm.height() + 2 * HEADER_PAD)
+                if body_like and block.kind in _COPY_KINDS:
+                    copy_rect = QRect(width - CARD_PAD_X - COPY_W, y, COPY_W, header.height())
+                path_rect = self._path_rect(block, header, copy_rect, fm)
+                entries.append(_Entry(bid, block, header, copy_rect, None, None, [], path_rect))
+                entry_index = len(entries) - 1
+                y += header.height() + 2
+
+            body_rect: QRect | None = None
+            doc: QTextDocument | None = None
+            if body_like and not collapsed_eff:
+                doc, link_pairs = self._make_doc(block, option)
+                body_x = x + (MARKER_W if show_header else 6)
+                body_w = width - CARD_PAD_X - body_x - (COPY_W if copy_rect else 0) - 6
+                doc.setTextWidth(max(body_w, 16))
+                h = int(doc.size().height() + 0.999)
+                if y + h > MAX_LAY_HEIGHT:
+                    # clip this body at the budget; the notice below ends the card
+                    h = max(0, MAX_LAY_HEIGHT - y)
+                    truncated = True
+                if h > 0:
+                    body_rect = QRect(body_x, y, body_w, h)
+                    anchors: list[tuple[QRectF, str]] = [
+                        (rect.translated(float(body_rect.x()), float(body_rect.y())), href)
+                        for rect, href in _anchor_rects(doc, link_pairs)
+                        if rect.bottom() <= h + 0.5  # keep hits inside the visible part
+                    ]
+                    y += h + BLOCK_GAP
+                    if entry_index is not None:
+                        attached = entries[entry_index]
+                        attached.body_rect = body_rect
+                        attached.doc = doc
+                        attached.anchors = anchors
+                    else:
+                        entries.append(
+                            _Entry(bid, block, None, None, body_rect, doc, anchors, None)
+                        )
+            if collapsed_eff and block.children:
+                skip_depth = depth
+            if truncated:
+                break
+        if truncated:
+            note = BlockNode(
+                kind=BlockKind.NOTICE,
+                clickable=False,
+                text=(
+                    "[content truncated - this card is taller than the list can "
+                    "position safely; collapse a block to reach the rest]"
+                ),
+            )
+            note_doc, _pairs = self._make_doc(note, option)
+            note_w = width - 2 * CARD_PAD_X - 12
+            note_doc.setTextWidth(max(note_w, 16))
+            nh = int(note_doc.size().height() + 0.999)
+            if nh > 0 and y + nh <= MAX_LAY_HEIGHT + TRUNC_RESERVE:
+                entries.append(
+                    _Entry(
+                        f"{card.id}#~trunc",
+                        note,
+                        None,
+                        None,
+                        QRect(CARD_PAD_X + 6, y, note_w, nh),
+                        note_doc,
+                        [],
+                        None,
+                    )
+                )
+                y += nh + BLOCK_GAP
+        height = max(y + CARD_PAD_BOTTOM - BLOCK_GAP, head_rect.height() + 2 * CARD_PAD_TOP)
+        fill = self._card_fill(card, option)
+        return _Layout(card.id, self._head_text(card), head_rect, entries, height, fill)
+
+    # -- document construction ---------------------------------------------------
+    @staticmethod
+    def _is_dark(option: QStyleOptionViewItem) -> bool:
+        pal = option.palette
+        return (
+            pal.color(QPalette.ColorRole.Text).lightness()
+            > pal.color(QPalette.ColorRole.Base).lightness()
+        )
+
+    def _make_doc(
+        self, block: BlockNode, option: QStyleOptionViewItem
+    ) -> tuple[QTextDocument, list[tuple[str, str]]]:
+        doc = QTextDocument()
+        doc.setDocumentMargin(0)
+        base = self._base if self._base is not None else option.font
+        mono = self._mono if self._mono is not None else option.font
+        kind = block.kind
+        dark = self._is_dark(option)
+        # color the uncolored runs (plain paragraphs, pre bodies, diff context)
+        # with the palette text color: Qt rich text defaults to black, which
+        # vanishes on dark card fills
+        wrap = f'<div style="color:{self._c(option, "Text").name()}">'
+        pairs: list[tuple[str, str]] = []
+        if kind is BlockKind.TEXT:
+            doc.setDefaultFont(base)
+            html, pairs = linkify_paths(
+                markdown_to_qthtml(block.text, dark),
+                self._base_dir,
+                self._c(option, "Highlight").name(),
+            )
+            doc.setHtml(wrap + html + "</div>")
+        elif kind is BlockKind.REASONING:
+            doc.setDefaultFont(base)
+            grey = _mix(self._c(option, "Text"), self._c(option, "Base"), 0.45)
+            style = "font-family:sans-serif; font-style:italic; color:" + grey.name()
+            doc.setHtml(escaped_pre(block.text, style))
+        elif kind is BlockKind.DIFF:
+            doc.setDefaultFont(mono)
+            doc.setHtml(wrap + diff_to_qthtml(block.text, dark) + "</div>")
+        elif kind is BlockKind.NOTICE:
+            doc.setDefaultFont(mono)
+            notice = "#f85149" if dark else "#cf222e"
+            doc.setHtml(escaped_pre(block.text, "color:" + notice))
+        else:  # TOOL
+            doc.setDefaultFont(mono)
+            html, pairs = linkify_paths(
+                escaped_pre(block.text), self._base_dir, self._c(option, "Highlight").name()
+            )
+            doc.setHtml(wrap + html + "</div>")
+        return doc, pairs
+
+    @staticmethod
+    def _path_rect(
+        block: BlockNode, header: QRect, copy_rect: QRect | None, fm: QFontMetrics
+    ) -> QRect | None:
+        """Clickable rect for the path text drawn inside a header title.
+
+        Geometry mirrors _paint_header so hits land exactly on the glyphs.
+        """
+        refs = block.refs
+        fpath = refs.get("path")
+        title = block.title or block.kind.value
+        if not isinstance(fpath, str) or not fpath or fpath not in title:
+            return None
+        spare = MARKER_W + 4 + (COPY_W + 6 if copy_rect is not None else 0)
+        status = f"[{block.status}]" if block.status else ""
+        status_w = fm.horizontalAdvance(status) + 10 if status else 0
+        title_w = max(20, header.width() - spare - status_w)
+        prefix_w = fm.horizontalAdvance(title[: title.find(fpath)])
+        if prefix_w >= title_w:
+            return None
+        # +6 slack: elidedText() clips at width == advance on some font metrics,
+        # which would render "app…" instead of the full "app.py"
+        avail = min(fm.horizontalAdvance(fpath) + 6, title_w - prefix_w)
+        return QRect(
+            header.left() + MARKER_W + prefix_w, header.top(), max(8, int(avail)), header.height()
+        )
+
+    def _head_text(self, card: MessageCard) -> str:
+        meta = card.meta
+        bits: list[str] = [card.role]
+        if meta.get("agent"):
+            bits.append(str(meta["agent"]))
+        model = meta.get("model")
+        if isinstance(model, dict):
+            mid = model.get("id") or model.get("modelID") or model.get("providerID")
+            if mid:
+                bits.append(str(mid))
+        elif isinstance(model, str) and model:
+            bits.append(model)
+        cost = meta.get("cost")
+        if cost:
+            bits.append("$" + format(float(cost), ".4f"))
+        if meta.get("streaming"):
+            bits.append("streaming...")
+        created = meta.get("created")
+        if isinstance(created, (int, float)) and created > 0:
+            bits.append(datetime.fromtimestamp(created / 1000).strftime("%H:%M"))
+        return "  \u00b7  ".join(bits)
+
+    # -- palette / font helpers -----------------------------------------------------
+    @staticmethod
+    def _c(option: QStyleOptionViewItem, role: str) -> QColor:
+        return option.palette.color(getattr(QPalette.ColorRole, role))
+
+    @staticmethod
+    def _card_fill(card: MessageCard, option: QStyleOptionViewItem) -> QColor | None:
+        if card.role == "user":
+            fill = _mix(
+                RecursiveCardDelegate._c(option, "Base"),
+                RecursiveCardDelegate._c(option, "Window"),
+                0.35,
+            )
+            fill.setAlpha(200)
+            return fill
+        if card.role not in ("assistant", "user"):
+            fill = _mix(
+                RecursiveCardDelegate._c(option, "Base"),
+                RecursiveCardDelegate._c(option, "Window"),
+                0.7,
+            )
+            fill.setAlpha(160)
+            return fill
+        return None
+
+    @staticmethod
+    def _status_color(option: QStyleOptionViewItem, status: str) -> QColor:
+        if status in ("running", "streaming"):
+            return RecursiveCardDelegate._c(option, "Highlight")
+        if status == "error":
+            return QColor("#cf222e")
+        return _mix(
+            RecursiveCardDelegate._c(option, "Text"), RecursiveCardDelegate._c(option, "Base"), 0.5
+        )
+
+    def _ensure_fonts(self, option: QStyleOptionViewItem) -> None:
+        if self._base is not None:
+            return
+        # NOTE: copy the fonts! option.font is owned by the option wrapper and
+        # its C++ side dies when the option is garbage-collected.
+        base = QFont(option.font)
+        mono = QFont("monospace")
+        size = base.pointSizeF() if base.pointSizeF() > 0 else 10.0
+        mono.setPointSizeF(size)
+        mono.setStyleHint(QFont.StyleHint.TypeWriter)
+        small = QFont(base)
+        small.setPointSizeF(max(7.0, size - 1.5))
+        self._base = base
+        self._mono = mono
+        self._small = small
+
+    # -- painting -----------------------------------------------------------------
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        lay = self.layout_for(index, option)
+        if lay is None:
+            return
+        painter.save()
+        # never bleed past the row slot: if the view's cached row geometry
+        # ever lags behind the delegate layout, hidden beats overlapping
+        painter.setClipRect(option.rect)
+        origin = option.rect.topLeft()
+        painter.translate(float(origin.x()), float(origin.y()))
+
+        border = _mix(self._c(option, "Text"), self._c(option, "Window"), 0.72)
+        border.setAlpha(110)
+        painter.setPen(QPen(border))
+        painter.setBrush(QBrush(lay.fill) if lay.fill is not None else Qt.BrushStyle.NoBrush)
+        # trust the view's rect over the cached height: whatever geometry the
+        # view settled on, the painted card must match it exactly
+        box_h = float(min(lay.height, option.rect.height())) - 1.0
+        card_box = QRectF(0.5, 0.5, float(option.rect.width()) - 1, box_h)
+        # rows are NoSelection in the view (clicking used to select + scroll);
+        # no selected-fill path exists by design
+        painter.drawRoundedRect(card_box, 6.0, 6.0)
+
+        self._paint_head(painter, lay, option)
+        for entry in lay.entries:
+            if entry.header is not None:
+                self._paint_header(painter, entry, lay, option)
+            if entry.doc is not None and entry.body_rect is not None:
+                # NOTE: drawContents(painter, rect) clips in painter coords and
+                # keeps the doc anchored at origin - it is NOT a target rect.
+                # Position the doc by translating, clip explicitly.
+                painter.save()
+                if (
+                    self._hover is not None
+                    and self._hover_anchor is not None
+                    and self._hover[0] == lay.card_id
+                    and self._hover[1] == entry.block_id
+                    and self._hover[2] == "link"
+                ):
+                    wash = self._c(option, "Highlight")
+                    wash.setAlpha(30)
+                    painter.fillRect(self._hover_anchor, wash)
+                painter.setClipRect(QRectF(entry.body_rect))
+                painter.translate(float(entry.body_rect.x()), float(entry.body_rect.y()))
+                entry.doc.drawContents(painter)
+                painter.restore()
+        painter.restore()
+
+    def _paint_head(self, painter: QPainter, lay: _Layout, option: QStyleOptionViewItem) -> None:
+        if self._small is None:
+            return
+        fsmall = QFontMetrics(self._small)
+        painter.setFont(self._small)
+        col = self._c(option, "Text")
+        col.setAlpha(150)
+        painter.setPen(col)
+        text = fsmall.elidedText(lay.head_text, Qt.TextElideMode.ElideRight, lay.head_rect.width())
+        _ = painter.drawText(
+            lay.head_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text
+        )
+
+    def _paint_header(
+        self, painter: QPainter, entry: _Entry, lay: _Layout, option: QStyleOptionViewItem
+    ) -> None:
+        header, block = entry.header, entry.block
+        assert header is not None
+        hover_key = self._hover
+        hovering = (
+            hover_key is not None and hover_key[0] == lay.card_id and hover_key[1] == entry.block_id
+        )
+        if hovering and hover_key is not None and hover_key[2] == "header":
+            wash = self._c(option, "Highlight")
+            wash.setAlpha(38)
+            painter.fillRect(header, wash)
+
+        fm = option.fontMetrics
+        painter.setFont(option.font)
+        if block.clickable:
+            mark = "\u25b8" if block.collapsed else "\u25be"
+            painter.setPen(self._c(option, "Text"))
+            _ = painter.drawText(
+                QRect(header.left(), header.top(), MARKER_W, header.height()),
+                Qt.AlignmentFlag.AlignCenter,
+                mark,
+            )
+        status = f"[{block.status}]" if block.status else ""
+        spare = MARKER_W + 4 + (COPY_W + 6 if entry.copy_rect is not None else 0)
+        status_w = fm.horizontalAdvance(status) + 10 if status else 0
+        title_w = max(20, header.width() - spare - status_w)
+        title = block.title or block.kind.value
+        title_col = self._c(option, "Text")
+        if block.kind is BlockKind.REASONING:
+            title_col = _mix(title_col, self._c(option, "Base"), 0.45)
+        refs = block.refs
+        fpath = refs.get("path")
+        if entry.path_rect is not None and isinstance(fpath, str) and fpath and fpath in title:
+            # two-tone header: the file path reads as a link (click-to-open)
+            cut = title.find(fpath)
+            prefix, suffix = title[:cut], title[cut + len(fpath) :]
+            title_x = header.left() + MARKER_W
+            if prefix:
+                painter.setPen(title_col)
+                _ = painter.drawText(
+                    QRect(title_x, header.top(), entry.path_rect.left() - title_x, header.height()),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    prefix,
+                )
+            if hovering and hover_key is not None and hover_key[2] == "path":
+                wash = self._c(option, "Highlight")
+                wash.setAlpha(30)
+                painter.fillRect(entry.path_rect, wash)
+            painter.setPen(self._c(option, "Highlight"))
+            pw = entry.path_rect.width()
+            _ = painter.drawText(
+                entry.path_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                fm.elidedText(fpath, Qt.TextElideMode.ElideRight, pw),
+            )
+            if suffix:
+                sx = entry.path_rect.right() + 1
+                room = title_x + title_w - sx
+                if room > 0:
+                    painter.setPen(title_col)
+                    _ = painter.drawText(
+                        QRect(sx, header.top(), room, header.height()),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        fm.elidedText(suffix, Qt.TextElideMode.ElideRight, room),
+                    )
+        else:
+            painter.setPen(title_col)
+            _ = painter.drawText(
+                QRect(header.left() + MARKER_W, header.top(), title_w, header.height()),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                fm.elidedText(title, Qt.TextElideMode.ElideRight, title_w),
+            )
+        if status:
+            painter.setPen(self._status_color(option, block.status or ""))
+            _ = painter.drawText(
+                QRect(
+                    header.left() + MARKER_W + title_w + 6, header.top(), status_w, header.height()
+                ),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                status,
+            )
+        if entry.copy_rect is not None:
+            glyph = self._c(option, "Text")
+            copy_hovered = hovering and hover_key is not None and hover_key[2] == "copy"
+            glyph.setAlpha(210 if copy_hovered else 110)
+            self._draw_copy_icon(painter, entry.copy_rect, glyph)
+
+    @staticmethod
+    def _draw_copy_icon(painter: QPainter, rect: QRect, color: QColor) -> None:
+        side = float(min(rect.width(), rect.height()) - 7)
+        if side < 6:
+            return
+        cx = float(rect.center().x())
+        cy = float(rect.center().y())
+        pen = QPen(color)
+        pen.setWidthF(1.2)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        back = QRectF(cx - side / 2 - 2, cy - side / 2 - 2, side, side)
+        front = QRectF(cx - side / 2 + 2, cy - side / 2 + 2, side, side)
+        painter.drawRoundedRect(back, 1.5, 1.5)
+        painter.setBrush(QBrush(RecursiveCardDelegate._copy_backdrop(painter)))
+        painter.drawRoundedRect(front, 1.5, 1.5)
+
+    @staticmethod
+    def _copy_backdrop(painter: QPainter) -> QColor:
+        col = painter.background().color()
+        if not col.isValid():
+            return QColor("#ffffff")
+        return col
+
+    # -- interaction -----------------------------------------------------------------
+    def editorEvent(
+        self,
+        event: QEvent,
+        model: Any,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> bool:
+        et = event.type()
+        if et == QEvent.Type.MouseMove:
+            self._update_hover(event, index, option)
+            return False
+        if (
+            et == QEvent.Type.MouseButtonPress
+            and isinstance(event, QMouseEvent)
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            if not index.isValid():
+                return False
+            # run the hit action (copy / link / path chip / header toggle)...
+            _ = self._handle_press(event, index, option)
+            # ...and ALWAYS consume the press. QListView must never see it:
+            # its press handler moves the current index and re-anchors rows
+            # taller than the viewport to their top edge - the user reported
+            # every click "scrolling to the start of the item". Sticky-scroll
+            # unpinning now lives in ChatListView's viewport event filter.
+            return True
+        return False
+
+    def _handle_press(self, event: QMouseEvent, index: Any, option: QStyleOptionViewItem) -> bool:
+        lay = self.layout_for(index, option)
+        if lay is None:
+            return False
+        local = event.position().toPoint() - option.rect.topLeft()
+        hit = self._hit(lay, local)
+        if _DEBUG_PRESS:
+            print(
+                f"[press-dbg] row={index.row()} rect={option.rect.width()}x{option.rect.height()} "
+                f"local=({local.x()},{local.y()}) hit={hit[1] if hit else None} "
+                f"lay_h={lay.height}",
+                file=sys.stderr,
+            )
+        if hit is None:
+            return False
+        entry, part = hit
+        if part == "copy":
+            _ = QApplication.clipboard().setText(entry.block.text)
+            return True
+        if part == "link":
+            href = next(
+                (h for rect, h in entry.anchors if rect.contains(QPointF(local))),
+                "",
+            )
+            if href:
+                path, line = parse_file_href(href)
+                self.fileRequested.emit(path, line)
+                return True
+            return False
+        if part == "path":
+            refs = entry.block.refs
+            fpath = refs.get("path")
+            if isinstance(fpath, str) and fpath:
+                line = refs.get("line")
+                absolute = refs.get("abs")  # attachment chips carry the full path
+                resolved = absolute if isinstance(absolute, str) and absolute else fpath
+                self.fileRequested.emit(
+                    self._resolve_path(resolved), int(line) if isinstance(line, int) else 0
+                )
+                return True
+            return False
+        if part == "header" and entry.block.clickable and self._on_toggle is not None:
+            self._on_toggle(entry.block_id)
+            # editorEvent consumes the press regardless of this return value;
+            # it only reports the hit outcome now
+            return False
+        return False
+
+    def _resolve_path(self, raw: str) -> str:
+        if raw.startswith("/"):
+            return raw
+        return os.path.normpath(os.path.join(self._base_dir or "", raw))
+
+    def hit_test(
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        option: QStyleOptionViewItem,
+        pos: QPoint,
+    ) -> tuple[str, str] | None:
+        """Hit test for a viewport-coordinate point: -> (block_id, part)."""
+        lay = self.layout_for(index, option)
+        if lay is None:
+            return None
+        hit = self._hit(lay, pos - option.rect.topLeft())
+        if hit is None:
+            return None
+        return hit[0].block_id, hit[1]
+
+    @staticmethod
+    def _hit(lay: _Layout, local: QPoint) -> tuple[_Entry, str] | None:
+        lp = QPointF(local)
+        for entry in lay.entries:
+            if entry.copy_rect is not None and entry.copy_rect.contains(local):
+                return entry, "copy"
+            if entry.path_rect is not None and entry.path_rect.contains(local):
+                return entry, "path"
+            if entry.header is not None and entry.block.clickable and entry.header.contains(local):
+                return entry, "header"
+            for rect, _href in entry.anchors:
+                if rect.contains(lp):
+                    return entry, "link"
+        return None
+
+    # -- hover (visual only, never consumes the move event) ---------------------------
+    def _update_hover(self, event: QEvent, index: Any, option: QStyleOptionViewItem) -> None:
+        card = index.data(CardRole)
+        new: tuple[str, str, str] | None = None
+        lay = self.layout_for(index, option)
+        if isinstance(card, MessageCard) and lay is not None and isinstance(event, QMouseEvent):
+            local = event.position().toPoint() - option.rect.topLeft()
+            hit = self._hit(lay, local)
+            if hit is not None:
+                new = (card.id, hit[0].block_id, hit[1])
+                if hit[1] == "link":
+                    lp = QPointF(local)
+                    for rect, _href in hit[0].anchors:
+                        if rect.contains(lp):
+                            self._hover_anchor = rect
+                            break
+            if new is None:
+                self._hover_anchor = None
+        else:
+            self._hover_anchor = None
+        self._set_hover(new, option)
+
+    def _set_hover(self, new: tuple[str, str, str] | None, option: QStyleOptionViewItem) -> None:
+        if new == self._hover:
+            return
+        old_rect = self._hover_rect
+        self._hover = new
+        self._hover_rect = QRect(option.rect)
+        widget = option.widget
+        if widget is None:  # pyright: ignore[reportUnnecessaryComparison] - stubs lie; C++ side really uses nullptr
+            return
+        widget.setCursor(
+            Qt.CursorShape.PointingHandCursor if new is not None else Qt.CursorShape.ArrowCursor
+        )
+        if old_rect is not None:
+            widget.update(old_rect)
+        widget.update(option.rect)

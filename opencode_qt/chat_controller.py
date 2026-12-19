@@ -1,0 +1,235 @@
+"""ChatController - sole owner of GUI-side card state (Этап 3).
+
+Bridges ``OpenCodeSessionStore`` -> ``CardListModel``:
+
+* rebuilds cards via the store's mapper and applies *collapse overrides*
+  here (the mapper only supplies defaults), so streaming rebuilds never
+  lose the user's expand/collapse state - overrides are keyed by the stable
+  ``iter_blocks`` block id; pristine mapper defaults are recorded on first
+  sight because cached/rebuilt card objects are mutable;
+* computes a cheap per-card *revision* (kind/title/status/text length/collapse
+  bits); a revision change is what triggers ``dataChanged`` + layout rebuild;
+* diffs the rebuilt list into minimal model signals - append tail / remove
+  tail / in-place row replacements; only session switches (or mid-list
+  divergence) do a full reset, so scroll position survives streaming;
+* debounces store notifications (~70 ms) so SSE delta storms cause one
+  rebuild, not hundreds.
+
+The delegate talks back exclusively through :meth:`toggle_collapse`.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtCore import QObject, QTimer
+
+from .cards import BlockKind, BlockNode, MessageCard
+from .chat_model import CardListModel, iter_blocks
+from .store import OpenCodeSessionStore
+
+REFRESH_DEBOUNCE_MS = 70
+
+
+def card_revision(card: MessageCard) -> int:
+    """Fingerprint deciding whether a card needs repaint/relayout.
+
+    Deliberately cheap: hashes block identity + lengths + statuses + collapse
+    bits, not full text (trade-off agreed in PLAN.md - equal-length in-place
+    text edits resurface at the next mapper change).
+    """
+    acc: list[Any] = [card.id, card.role, len(card.message_ids)]
+    for _bid, block, _path in iter_blocks(card):
+        acc.append(
+            (
+                block.kind.value,
+                block.title,
+                block.status or "",
+                len(block.text),
+                bool(block.collapsed),
+                len(block.children),
+            )
+        )
+    meta = card.meta
+    acc.append(bool(meta.get("streaming")))
+    acc.append(bool(meta.get("error")))
+    acc.append(len(meta.get("files") or []))
+    return hash(tuple(acc))
+
+
+class ChatController(QObject):
+    model: CardListModel
+
+    def __init__(self, store: OpenCodeSessionStore, *, parent: Any | None = None) -> None:
+        super().__init__(parent)
+        self._store: OpenCodeSessionStore = store
+        self.model = CardListModel(self)
+
+        self._session_id: str | None = None
+        #: block id -> user override (absence = mapper default)
+        self._overrides: dict[str, bool] = {}
+        #: block id -> the mapper's own collapse preference that the CURRENT
+        #: collapse was derived from. When the mapper changes its mind (text
+        #: finishes streaming and crosses the fold threshold) the default
+        #: re-asserts itself; explicit user toggles in _overrides always win.
+        #: (Shared, mutable child-card objects from the store cache are reset
+        #: from the pristine mapper block, so defaults must stay recoverable.)
+        self._block_defaults: dict[str, bool] = {}
+        #: child sessions feeding SUBAGENT blocks (their events also refresh)
+        self._child_sids: set[str] = set()
+        self._dirty: bool = False
+
+        self._timer: QTimer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(REFRESH_DEBOUNCE_MS)
+        _ = self._timer.timeout.connect(self._flush)
+
+        _ = store.messageChanged.connect(self._on_message)
+        _ = store.historyLoaded.connect(self._on_history)
+        _ = store.permissionAsked.connect(self._on_permission_asked)
+        _ = store.permissionResolved.connect(self._on_permission_resolved)
+
+    # -- session management ---------------------------------------------------
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    def set_session(self, session_id: str | None, *, load: bool = True) -> None:
+        """Switch the displayed session (resets the model).
+
+        ``load=False`` skips the synchronous history fetch: the embedder
+        promises to call ``store.load_session`` itself (background prefetched
+        path in OpenCodeChatWidget) - until then the view stays empty.
+        """
+        if session_id == self._session_id:
+            return
+        self._session_id = session_id
+        self._dirty = False
+        self._timer.stop()
+        self.model.set_rows([], {})
+        if session_id and load:
+            self._store.load_session(session_id)  # historyLoaded -> sync
+
+    # -- refresh scheduling ----------------------------------------------------
+    def schedule(self, *, immediate: bool = False) -> None:
+        if not self._session_id:
+            return
+        self._dirty = True
+        if immediate:
+            self._timer.stop()
+            self._flush()
+        else:
+            self._timer.start()
+
+    def sync_now(self) -> None:
+        """Force a debounced-pending rebuild (also used by tests)."""
+        if self._dirty and self._session_id:
+            self._timer.stop()
+            self._flush()
+
+    def _on_message(self, sid: str, _mid: str) -> None:
+        if sid == self._session_id or sid in self._child_sids:
+            self.schedule()
+
+    def _on_history(self, sid: str) -> None:
+        if sid == self._session_id:
+            self.schedule(immediate=True)
+
+    def _on_permission_asked(self, _payload: dict[str, Any]) -> None:
+        self.schedule()
+
+    def _on_permission_resolved(self, _sid: str, _rid: str) -> None:
+        self.schedule()
+
+    # -- rebuild + diff ---------------------------------------------------------
+    def _rebuild(self) -> list[MessageCard]:
+        assert self._session_id is not None
+        cards = self._store.build_cards(self._session_id, include_children=True)
+        self._apply_overrides(cards)
+        self._child_sids = self._collect_child_sids(cards)
+        return cards
+
+    @staticmethod
+    def _collect_child_sids(cards: list[MessageCard]) -> set[str]:
+        out: set[str] = set()
+        for card in cards:
+            for _bid, block, _path in iter_blocks(card):
+                if block.kind is BlockKind.SUBAGENT:
+                    out.update(str(s) for s in (block.refs.get("sessions") or []))
+        return out
+
+    def _apply_overrides(self, cards: list[MessageCard]) -> None:
+        for card in cards:
+            for bid, block, _path in iter_blocks(card):
+                # the block arriving here carries the mapper's fresh
+                # preference (e.g. an unfolded streaming block that is now
+                # finished and huge must fold - pinning the very first
+                # default used to keep streamed monsters expanded forever).
+                # A user toggle wins only while nothing has re-folded the
+                # mapper's own mind since that toggle.
+                mapper_pref = block.collapsed
+                known = self._block_defaults.get(bid)
+                if known is None or known != mapper_pref:
+                    self._block_defaults[bid] = mapper_pref
+                    _ = self._overrides.pop(bid, None)
+                block.collapsed = self._overrides.get(bid, mapper_pref)
+
+    def _flush(self) -> None:
+        if not self._dirty or not self._session_id:
+            return
+        self._dirty = False
+        cards = self._rebuild()
+        revisions = {card.id: card_revision(card) for card in cards}
+        self._apply_diff(cards, revisions)
+
+    def _apply_diff(self, cards: list[MessageCard], revisions: dict[str, int]) -> None:
+        model = self.model
+        old_cards = model.cards()
+        old_ids = [c.id for c in old_cards]
+        new_ids = [c.id for c in cards]
+
+        if not old_ids:
+            model.append_rows(cards, revisions)
+            return
+
+        # longest common id-prefix: rows there can only be content edits
+        i = 0
+        changed: list[int] = []
+        while i < len(old_ids) and i < len(new_ids) and old_ids[i] == new_ids[i]:
+            if revisions[old_ids[i]] != model.revision_of(old_ids[i]):
+                changed.append(i)
+            i += 1
+
+        if i < len(old_ids) or i < len(new_ids):
+            if i == len(old_ids):
+                model.append_rows(cards[i:], revisions)
+            elif i == len(new_ids):
+                model.remove_rows(i, len(old_ids) - i)
+            else:
+                # mid-list divergence (rare) - the only case we reset
+                model.set_rows(cards, revisions)
+                return
+
+        for row in changed:
+            model.replace_row(row, cards[row], revisions[cards[row].id])
+        if changed:
+            model.touch_rows(changed)
+
+    # -- delegate callbacks -----------------------------------------------------
+    def toggle_collapse(self, block_id: str) -> None:
+        block = self.find_block(block_id)
+        if block is None or not block.clickable:
+            return
+        self._overrides[block_id] = not block.collapsed
+        self.schedule(immediate=True)
+
+    def set_collapsed(self, block_id: str, collapsed: bool) -> None:
+        self._overrides[block_id] = collapsed
+        self.schedule(immediate=True)
+
+    def find_block(self, block_id: str) -> BlockNode | None:
+        for card in self.model.cards():
+            for bid, block, _path in iter_blocks(card):
+                if bid == block_id:
+                    return block
+        return None
