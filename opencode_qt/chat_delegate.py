@@ -643,10 +643,12 @@ class RecursiveCardDelegate(QStyledItemDelegate):
     @staticmethod
     def _card_fill(card: MessageCard, option: QStyleOptionViewItem) -> QColor | None:
         if card.role == "user":
+            # only a faint blue tint (0.16): strong Highlight wash competed
+            # with the blue role badge and file-link text (user feedback)
             fill = _mix(
                 RecursiveCardDelegate._c(option, "Base"),
                 RecursiveCardDelegate._c(option, "Highlight"),
-                0.82,
+                0.16,
             )
             fill.setAlpha(200)
             return fill
