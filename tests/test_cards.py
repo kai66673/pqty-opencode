@@ -2,6 +2,8 @@
 
 from typing import Any
 
+import pytest
+
 from opencode_qt.cards import BlockKind, build_cards, render_cards
 
 
@@ -88,6 +90,36 @@ def test_long_tool_output_auto_collapses():
     card = build_cards(history)[0]
     tool = card.blocks[0]
     assert tool.kind == BlockKind.TOOL and tool.collapsed is True
+
+
+# ROADMAP B7: shell/edit/read/grep families fold by default even with a tiny
+# body; unknown tools keep the old expand-by-default behavior
+@pytest.mark.parametrize("name", ["shell", "bash", "read", "grep", "edit", "write", "apply_patch"])
+def test_noisy_tools_collapse_by_default(name: str) -> None:
+    inp: dict[str, Any] = {"path": "a.py", "command": "ls"}
+    if name == "edit":
+        inp = {"path": "a.py", "diff": "--- a\n+++ b\n+print()\n"}
+    seg = _tool("call_1", name, input=inp, output="tiny")
+    history = [_assistant("msg_a1", [seg])]
+    blocks = build_cards(history)[0].blocks
+    tool = next(b for b in blocks if b.kind is BlockKind.TOOL)
+    assert tool.collapsed is True
+    if name == "edit":  # the attached diff folds too, so the fold reads as one unit
+        diff = next(b for b in blocks if b.kind is BlockKind.DIFF)
+        assert diff.collapsed is True
+
+
+@pytest.mark.parametrize("status,expected", [("running", False), ("completed", True)])
+def test_noisy_tool_folds_only_when_finished(status: str, expected: bool) -> None:
+    history = [_assistant("msg_a1", [_tool("call_1", "shell", status=status)])]
+    tool = build_cards(history)[0].blocks[0]
+    assert tool.collapsed is expected
+
+
+def test_unknown_tool_stays_expanded() -> None:
+    history = [_assistant("msg_a1", [_tool("call_1", "web_search", output="tiny result")])]
+    tool = build_cards(history)[0].blocks[0]
+    assert tool.kind == BlockKind.TOOL and tool.collapsed is False
 
 
 def test_running_tool_shows_status_and_stays_expanded():

@@ -36,6 +36,10 @@ FILE_TOOLS = {
     "patch",
 }
 TASK_TOOLS = {"task", "subagent", "agent", "explore", "general"}
+#: tools whose finished bodies are noise by default (ROADMAP B7): the header
+#: already shows the command/path and status. `shell`/`read` verified against
+#: a real session; `grep`/`bash`/`local_shell` are belt-and-braces spellings.
+COLLAPSE_BY_DEFAULT_TOOLS = {"shell", "bash", "local_shell", "grep", "read"} | FILE_TOOLS
 #: tool output longer than this is collapsed by the mapper itself
 TOOL_COLLAPSE_CHARS = 1200
 #: plain text bodies longer than this start collapsed: a single QListView
@@ -345,7 +349,13 @@ def _tool_blocks(
                 text=diff_text,
                 language="diff",
                 status=status,
-                collapsed=len(diff_text) > TOOL_COLLAPSE_CHARS,
+                collapsed=(
+                    status in ("completed", "error")
+                    and (
+                        len(diff_text) > TOOL_COLLAPSE_CHARS
+                        or tool_name in COLLAPSE_BY_DEFAULT_TOOLS
+                    )
+                ),
                 refs=refs,
             )
         )
@@ -357,8 +367,12 @@ def _tool_blocks(
     if seg.get("error"):
         body_parts.append(str(seg["error"]))
     body = "\n".join(p for p in body_parts if p)
+    # finished noisy tools (shell/edit/read/grep) fold regardless of size;
+    # this only changes the mapper preference - a user toggle still wins
+    # until the mapper re-folds (see ChatController._apply_overrides)
+    foldable = tool_name in COLLAPSE_BY_DEFAULT_TOOLS
     collapsed = status in ("completed", "error") and (
-        len(body) > TOOL_COLLAPSE_CHARS or bool(meta.get("truncated"))
+        len(body) > TOOL_COLLAPSE_CHARS or bool(meta.get("truncated")) or foldable
     )
     blocks.append(
         BlockNode(

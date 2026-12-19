@@ -184,14 +184,34 @@ def test_remove_tail_rows(rig: Rig) -> None:
 
 
 # ---------------------------------------------------------------- collapse state
-def test_collapse_override_survives_rebuild(rig: Rig) -> None:
-    tool_id = "msg_a1#2"  # the bash tool block of the assistant card
+@pytest.mark.parametrize(
+    "name,default_folded",
+    [("bash", True), ("web_search", False)],
+    ids=["foldable-default", "expanded-default"],
+)
+def test_collapse_override_survives_rebuild(
+    qapp: QApplication, name: str, default_folded: bool
+) -> None:
+    """The user's toggle must win across mapper rebuilds for both B7-folding
+    tools (bash) and ordinary tools (web_search), as long as the mapper's own
+    preference did not change in between (controller resets the override then
+    on purpose - a freshly finished huge block re-folds)."""
+    import copy as _copy
+
+    from fakes import HISTORY
+
+    hist = _copy.deepcopy(HISTORY)
+    for part in hist[1]["content"]:
+        if part.get("type") == "tool":
+            part["name"] = name
+    rig = Rig(qapp, history=hist)
+    tool_id = "msg_a1#2"  # the tool block of the assistant card
     first = rig.controller.find_block(tool_id)
-    assert first is not None and first.collapsed is False
+    assert first is not None and first.collapsed is default_folded
     rig.controller.toggle_collapse(tool_id)
     # (fresh lookup: the rebuild replaces BlockNode objects)
     second = rig.controller.find_block(tool_id)
-    assert second is not None and second.collapsed is True
+    assert second is not None and second.collapsed is not default_folded
     # stream a follow-up part -> mapper rebuilds the card with default state;
     # the override must win
     rig.store._on_raw_event(
@@ -208,8 +228,8 @@ def test_collapse_override_survives_rebuild(rig: Rig) -> None:
     )
     rig.controller.sync_now()
     tool_again = rig.controller.find_block(tool_id)
-    assert tool_again is not None and tool_again.collapsed is True
-    assert rig.controller._overrides[tool_id] is True
+    assert tool_again is not None and tool_again.collapsed is not default_folded
+    assert rig.controller._overrides[tool_id] is not default_folded
 
 
 def test_click_header_toggles_and_notifies(rig: Rig) -> None:
@@ -220,11 +240,11 @@ def test_click_header_toggles_and_notifies(rig: Rig) -> None:
     # viewport to the top of a tall row)
     assert rig.click(tool_id, "header") is True
     first = rig.controller.find_block(tool_id)
-    assert first is not None and first.collapsed is True
+    assert first is not None and first.collapsed is False  # B7: bash folds by default
     assert rig.changed, "dataChanged must fire for the toggled card"
     assert rig.click(tool_id, "header") is True
     second = rig.controller.find_block(tool_id)
-    assert second is not None and second.collapsed is False
+    assert second is not None and second.collapsed is True
 
 
 def test_nonclickable_header_is_not_hit(rig: Rig) -> None:
@@ -259,7 +279,7 @@ def test_real_click_header_toggles_without_selection(rig: Rig) -> None:
     assert sel is None or not sel.isSelected(idx), "rows must not be selectable at all"
     assert rig.view.currentIndex() == cur_before, "the press must not move the current index"
     block = rig.controller.find_block(tool_id)
-    assert block is not None and block.collapsed is True  # and toggle it
+    assert block is not None and block.collapsed is False  # and toggle it (B7 default folded)
 
 
 # ---------------------------------------------------------------- no selection
@@ -516,6 +536,10 @@ def test_body_pixels_actually_painted(rig: Rig) -> None:
     positioning, which made every block body invisible."""
     from PySide6.QtGui import QImage, QPainter
 
+    # the bash body folds by default (ROADMAP B7): expand first, then verify
+    # the expanded body really paints pixels
+    _ = rig.controller.toggle_collapse("msg_a1#2")
+    rig.controller.sync_now()
     img = QImage(720, 500, QImage.Format.Format_RGB32)
     img.fill(rig.view.palette().color(rig.view.backgroundRole()))
     painter = QPainter(img)
@@ -835,6 +859,10 @@ def test_anchor_outside_first_block_is_clickable(qapp: QApplication) -> None:
     assert calls == [("/proj/src/deep.py", 7)]
 
     gbid = _block_id_by_kind(rig, BlockKind.TOOL, "beta.rs")
+    # the grep tool folds by default (ROADMAP B7): expand so its output lines
+    # (2nd+ block) become layout-able/clickable
+    _ = rig.controller.toggle_collapse(gbid)
+    rig.controller.sync_now()
     _o, gentry = rig.entry(gbid)
     assert gentry.anchors, "grep output lines (2nd pre block) must be linkified too"
     target = next((r, h) for r, h in gentry.anchors if h.endswith("beta.rs?start=3&end=3"))
