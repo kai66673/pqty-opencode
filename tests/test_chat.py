@@ -247,14 +247,28 @@ def test_click_header_toggles_and_notifies(rig: Rig) -> None:
     assert second is not None and second.collapsed is True
 
 
-def test_nonclickable_header_is_not_hit(rig: Rig) -> None:
-    text_id = "msg_a1#1"
+def test_nonclickable_header_is_not_hit(qapp: QApplication) -> None:
+    # the compaction NOTICE keeps a header (it has a title) but is inert:
+    # plain TEXT blocks lost their status-only "text [completed]" headers
+    rig = Rig(qapp, history=GROUP_HISTORY)
+    text_id = "msg_b1#2"  # in-card interlude: title "Compaction", clickable False
     text_block = rig.controller.find_block(text_id)
     assert text_block is not None and text_block.clickable is False
+    assert text_block.title == "Compaction"
     # consumed (the view must not see any card press) but inert: no toggle
     assert rig.click(text_id, "header") is True
     again = rig.controller.find_block(text_id)
     assert again is not None and again.collapsed is False
+
+
+def test_small_text_blocks_render_headerless(rig: Rig) -> None:
+    """Regression (C17 preview find): TEXT blocks carry segment status since
+    the first commit, and a status-only header painted "text [completed]"
+    above every answer chunk - plain text must render as body only."""
+    lay = rig.view.delegate.layout_for(rig.model.index(1), rig.option_for(1))
+    assert lay is not None
+    entry = next(x for x in lay.entries if x.block_id == "msg_a1#1")
+    assert entry.header is None and entry.body_rect is not None
 
 
 def test_real_click_header_toggles_without_selection(rig: Rig) -> None:
@@ -549,6 +563,97 @@ def test_interlude_grouping_through_store_and_model(qapp: QApplication) -> None:
     assert len(merged.message_ids) == 3  # b1 + compaction + b2
     titles = [b.title for b in merged.blocks if b.kind == BlockKind.NOTICE]
     assert titles == ["Compaction"], "compaction visible inside the card"
+
+
+# ------------------------------------------------ activity grouping (C17, GUI)
+ACTIVITY_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+    {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 20},
+        "content": [
+            {"type": "text", "text": "plan"},
+            {
+                "type": "tool",
+                "id": "t1",
+                "name": "shell",
+                "state": {"status": "completed", "input": {"command": "ls"}, "output": "o1"},
+            },
+            {
+                "type": "tool",
+                "id": "t2",
+                "name": "shell",
+                "state": {"status": "completed", "input": {"command": "pwd"}, "output": "o2"},
+            },
+            {"type": "reasoning", "text": "thinking hard about it"},
+            {"type": "text", "text": "wrap"},
+        ],
+    },
+]
+
+
+def _entry_ids(rig: Rig, row: int = 1) -> list[str]:
+    idx = rig.model.index(row)
+    lay = rig.view.delegate.layout_for(idx, rig.option_for(row))
+    assert lay is not None
+    return [e.block_id for e in lay.entries]
+
+
+def test_activity_group_toggle_two_levels(qapp: QApplication) -> None:
+    """Collapsed group = one summary line; expanding it reveals per-tool
+    headers still folded at the B7 level (two-stage folding, TUI parity)."""
+    rig = Rig(qapp, history=ACTIVITY_HISTORY)
+    view_entries = _entry_ids(rig)
+    group_id = "msg_a1#1"
+    assert group_id in view_entries, "activity group has its own header entry"
+    assert not [b for b in view_entries if b.startswith(f"{group_id}/")], "children hidden"
+
+    rig.controller.toggle_collapse(group_id)  # expand the group
+    rig.controller.sync_now()
+    opened = _entry_ids(rig)
+    assert [b for b in opened if b.startswith(f"{group_id}/")] == [
+        f"{group_id}/0",
+        f"{group_id}/1",
+        f"{group_id}/2",
+    ], "tool/reasoning headers appear, nested under the group"
+
+    rig.controller.toggle_collapse(f"{group_id}/0")  # unfold one shell body
+    rig.controller.sync_now()
+    idx = rig.model.index(1)
+    lay = rig.view.delegate.layout_for(idx, rig.option_for(1))
+    assert lay is not None
+    bodies = {e.block_id: e.body_rect for e in lay.entries}
+    assert bodies[f"{group_id}/0"] is not None, "expanded tool shows its body"
+    assert bodies[f"{group_id}/1"] is None, "sibling stays B7-folded"
+
+
+def test_activity_group_override_survives_rebuild(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=ACTIVITY_HISTORY)
+    group_id = "msg_a1#1"
+    assert group_id in _entry_ids(rig)
+    rig.controller.toggle_collapse(group_id)  # user collapses... (it starts collapsed: open)
+    rig.controller.toggle_collapse(group_id)  # ...then closes it again - override now False
+    # a streamed delta rebuilds the mapper with default state: override wins
+    rig.store._on_raw_event(
+        ev(
+            "e9",
+            "session.text.delta",
+            {
+                "sessionID": "ses_1",
+                "assistantMessageID": "msg_a1",
+                "ordinal": 1,
+                "delta": "appended tail",
+            },
+        )
+    )
+    rig.controller.sync_now()
+    entry_ids = _entry_ids(rig)
+    assert group_id in entry_ids
+    assert not [b for b in entry_ids if b.startswith(f"{group_id}/")], "override keeps it collapsed"
 
 
 # ------------------------------------------------------------------ copy + hover

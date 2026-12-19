@@ -313,3 +313,90 @@ def test_boundary_interludes_keep_their_own_card() -> None:
     assert [c.role for c in cards] == ["user", "compaction", "assistant"]
     notice = [b for b in cards[1].blocks if b.kind == BlockKind.NOTICE]
     assert notice and notice[0].title == "[compaction]"
+
+
+# ------------------------------------------- activity grouping (C17, TUI-parity)
+def test_activity_run_collapses_with_tui_counts() -> None:
+    msgs = [
+        _assistant(
+            "msg_a1",
+            [
+                {"type": "text", "text": "working"},
+                _tool("t1", "shell", input={"command": "ls"}),
+                {"type": "reasoning", "text": "hmm"},
+                _tool("t2", "bash", input={"command": "ls -l"}),
+                {"type": "text", "text": "done"},
+            ],
+        )
+    ]
+    card = build_cards(msgs)[0]
+    kinds = [b.kind for b in card.blocks]
+    assert kinds == [BlockKind.TEXT, BlockKind.ACTIVITY, BlockKind.TEXT], "run between texts folds"
+    grp = card.blocks[1]
+    assert grp.title == "2 commands, 1 thought"
+    assert grp.collapsed and grp.clickable and not grp.text
+    assert len(grp.children) == 3
+
+
+def test_activity_threshold_and_buckets() -> None:
+    msgs = [
+        _assistant(
+            "msg_a1",
+            [
+                _tool("t1", "shell", input={"command": "ls"}),  # lone unit: not grouped
+                {"type": "text", "text": "note"},
+                _tool("t2", "edit", input={"path": "/a", "diff": "--- a\n+++ b\n+x"}),
+                _tool("t3", "read", input={"path": "/b"}),
+                _tool("t4", "weird", input={}),
+                {"type": "reasoning", "text": "deep"},
+                {"type": "reasoning", "text": "deeper"},
+            ],
+        )
+    ]
+    card = build_cards(msgs)[0]
+    assert [b.kind for b in card.blocks] == [
+        BlockKind.TOOL,
+        BlockKind.TEXT,
+        BlockKind.ACTIVITY,
+    ]
+    grp = card.blocks[2]
+    # the edit call yields DIFF + TOOL: counted once as "1 edit"
+    assert grp.title == "1 edit, 2 thoughts, 1 read, 1 tool"
+    assert len(grp.children) == 6  # DIFF rides along uncounted
+
+
+def test_activity_expanded_for_running_or_error_children() -> None:
+    msgs = [
+        _assistant(
+            "msg_a1",
+            [
+                _tool("t1", "shell", status="running", input={"command": "sleep"}),
+                {"type": "reasoning", "text": "planning"},
+                {"type": "text", "text": "then"},
+                _tool("t2", "shell", status="error", input={}, output="boom"),
+                _tool("t3", "shell", input={"command": "ls"}, output="ok"),
+            ],
+        )
+    ]
+    card = build_cards(msgs)[0]
+    assert [b.kind for b in card.blocks] == [BlockKind.ACTIVITY, BlockKind.TEXT, BlockKind.ACTIVITY]
+    live, broke = card.blocks[0], card.blocks[2]
+    assert live.status == "running" and not live.collapsed
+    assert live.title == "1 thought  ⋯", "running units are excluded from counts"
+    assert broke.status == "error" and not broke.collapsed
+    assert broke.title == "1 command"
+
+
+def test_activity_interlude_breaks_runs() -> None:
+    msgs = [
+        _assistant("msg_a1", [_tool("t1", "shell", input={"command": "ls"})]),
+        _interlude("msg_s1", "synthetic", "context"),
+        _assistant("msg_a2", [_tool("t2", "shell", input={"command": "ls"})]),
+    ]
+    card = build_cards(msgs)[0]
+    assert all(b.kind is not BlockKind.ACTIVITY for b in card.blocks), "runs of 1 stay flat"
+    assert [b.kind for b in card.blocks] == [
+        BlockKind.TOOL,
+        BlockKind.TEXT,
+        BlockKind.TOOL,
+    ]

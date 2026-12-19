@@ -56,6 +56,7 @@ class BlockKind(str, Enum):
     DIFF = "diff"
     SUBAGENT = "subagent"
     NOTICE = "notice"
+    ACTIVITY = "activity"
     ATTACH = "attach"  # user-message attachment chip (Этап 5.4)
 
 
@@ -147,6 +148,9 @@ def build_cards(
         else:
             current = None
             cards.append(_simple_card(msg))
+    for card in cards:
+        if card.role == "assistant":
+            card.blocks = _group_activity_runs(card.blocks)
     return cards
 
 
@@ -269,6 +273,115 @@ def _attachment_chip(item: Any) -> BlockNode | None:
     return BlockNode(kind=BlockKind.ATTACH, title=f"\U0001f4ce {name}{suffix}", clickable=False)
 
 
+#: TUI-parity activity grouping (ROADMAP C17, mirrors opencode's low-detail
+#: transcript: packages/tui activity-summary.ts / grouping/session.ts). Every
+#: run of consecutive tool/thought blocks inside an assistant card (i.e.
+#: between the visible TEXT answers) collapses into ONE summary block titled
+#: with per-bucket counts: "10 commands, 1 edit, 11 thoughts". Runs shorter
+#: than MIN_GROUP_UNITS units stay as-is (a lone tool call reads better by its
+#: own header than as "1 tool"); TEXT/NOTICE blocks break a run. DIFF and
+#: SUBAGENT are satellites of their TOOL block - not counted twice.
+MIN_GROUP_UNITS = 2
+GROUPABLE_KINDS = frozenset(
+    {BlockKind.TOOL, BlockKind.DIFF, BlockKind.REASONING, BlockKind.SUBAGENT}
+)
+_COMMAND_TOOLS = {"shell", "bash", "local_shell"}
+_SEARCH_TOOLS = {"grep", "glob"}
+_AGENT_TOOLS = {"task", "subagent"}
+#: bucket order for the summary label (TUI: command, edit, thought, read, ...)
+_ACTIVITY_BUCKETS = ("command", "edit", "thought", "read", "search", "agent", "tool")
+
+
+def _activity_bucket(tool_name: str) -> str:
+    if tool_name in _COMMAND_TOOLS:
+        return "command"
+    if tool_name in FILE_TOOLS:
+        return "edit"
+    if tool_name == "read":
+        return "read"
+    if tool_name in _SEARCH_TOOLS:
+        return "search"
+    if tool_name in _AGENT_TOOLS:
+        return "agent"
+    return "tool"
+
+
+def _group_activity_runs(blocks: list[BlockNode]) -> list[BlockNode]:
+    """Wrap each groupable run (>= MIN_GROUP_UNITS units) in one ACTIVITY node."""
+    out: list[BlockNode] = []
+    run: list[BlockNode] = []
+
+    def flush() -> None:
+        units = sum(
+            1
+            for b in run
+            if b.kind in (BlockKind.TOOL, BlockKind.REASONING)  # DIFF/SUBAGENT ride along
+        )
+        if units >= MIN_GROUP_UNITS:
+            out.append(_activity_block(run))
+        else:
+            out.extend(run)
+        run.clear()
+
+    for block in blocks:
+        if block.kind in GROUPABLE_KINDS:
+            run.append(block)
+        else:
+            flush()
+            out.append(block)
+    flush()
+    return out
+
+
+def _activity_block(run: list[BlockNode]) -> BlockNode:
+    """One collapsed summary for a finished run; expanded while any child is
+    running or errored (B7 rule: live/failing work stays visible). Counts
+    mirror the TUI: finished units only, running ones ride the status."""
+    counts: dict[str, int] = dict.fromkeys(_ACTIVITY_BUCKETS, 0)
+    running = errored = 0
+    busy_noun = ""
+    for block in run:
+        live = (block.status or "") in ("running", "streaming")
+        if block.kind is BlockKind.REASONING:
+            if live:
+                running += 1
+            elif block.text and (block.status or "") != "error":
+                counts["thought"] += 1
+            elif (block.status or "") == "error":
+                errored += 1
+            continue
+        if block.kind is not BlockKind.TOOL:
+            continue  # DIFF/SUBAGENT satellites: counted with their TOOL block
+        name = str(block.refs.get("tool_name") or "tool")
+        if live:
+            running += 1
+            if not busy_noun:
+                busy_noun = "command" if name in _COMMAND_TOOLS else name
+        elif (block.status or "") == "error":
+            errored += 1
+        else:
+            counts[_activity_bucket(name)] += 1
+    label = ", ".join(
+        f"{n} {bucket}{'' if n == 1 else 's' if bucket != 'search' else 'es'}"
+        for bucket, n in counts.items()
+        if n > 0
+    )
+    if not label and running:
+        label = f"Running {busy_noun}…" if busy_noun else "Thinking…"
+    if not label:
+        label = "steps"
+    status = "running" if running else ("error" if errored else None)
+    return BlockNode(
+        kind=BlockKind.ACTIVITY,
+        title=label + ("  ⋯" if running else ""),
+        status=status,
+        collapsed=not (running or errored),
+        clickable=True,
+        children=list(run),
+        refs={"group": "activity"},
+    )
+
+
 def _simple_card(msg: dict[str, Any]) -> MessageCard:
     mtype = msg.get("type", "user")
     text = msg.get("text") or ""
@@ -385,7 +498,7 @@ def _tool_blocks(
     tool_input = seg.get("input") if isinstance(seg.get("input"), dict) else None
     output = seg.get("output") or ""
     meta = seg.get("meta") or {}
-    refs: dict[str, Any] = {"tool_id": tool_id, "message_id": message_id}
+    refs: dict[str, Any] = {"tool_id": tool_id, "message_id": message_id, "tool_name": tool_name}
 
     path = _tool_path(tool_input)
     if path:

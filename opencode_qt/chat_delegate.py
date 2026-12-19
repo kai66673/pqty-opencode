@@ -456,7 +456,15 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             x = CARD_PAD_X + depth * INDENT
             body_like = block.kind in _BODY_KINDS and bool(block.text)
             collapsed_eff = bool(block.collapsed and block.clickable)
-            show_header = bool(block.clickable or block.title or block.status)
+            # TEXT carries segment status ("completed") since the mapper's first
+            # commit - a status-only header painted "text [completed]" above
+            # every answer chunk (noise found in the C17 grouped-card preview).
+            # TEXT headers exist only for foldable giant text (clickable+title).
+            show_header = bool(
+                block.clickable
+                or block.title
+                or (block.status and block.kind is not BlockKind.TEXT)
+            )
 
             header: QRect | None = None
             copy_rect: QRect | None = None

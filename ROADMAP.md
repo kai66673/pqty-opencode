@@ -155,19 +155,43 @@
 
 ## D. Производительность и надёжность
 
-17. **Профиль 1000+ карточек:** hit-rate layout-LRU, шторм sizeHint при
+17. **Вложенная группировка шагов внутри карточек — сделано (C17):** ран
+    подряд идущих TOOL/DIFF/REASONING/SUBAGENT внутри assistant-карточки
+    оборачивается mapper'ом в один ACTIVITY-блок — строка-сводка со счётчиками
+    («9 commands, 1 edit, 9 thoughts»), свёрнутая по умолчанию. Паритет с
+    low-detail транскриптом opencode 2.6.4 (packages/tui: activity-summary.ts,
+    grouping/session.ts):
+    - корзины TUI: shell/bash/local_shell→command, файловые edit/write/patch→edit,
+      read→read, grep/glob→search, task→agent, прочее→tool, reasoning→thought;
+      running-юниты из счёта исключены (status running + «⋯», busy-метка
+      «Running shell…»/«Thinking…»);
+    - DIFF/SUBAGENT — спутники TOOL-блока, не считаются вдвойне; ран < 2 юнитов
+      не группируется; ран рвут TEXT и NOTICE (compaction/synthetic из C16);
+    - при running/error-ребёнке группа развёрнута (правило B7: живое/падающее
+      видно) — тотальный TUI-collapse для живых шагов отвергнут сознательно;
+    - двуэтапная свёртка: группа→tool-заголовки→тела (B7), независимые тогглы;
+    - замер на реальном ходе (275 сообщений): top-level блоков 617→102 (49
+      групп), высота карточки 20546→11099 px (бюджет MAX_LAY_HEIGHT 30000,
+      жёсткий потолок 32767 — запас вырос), суммарно 80825→46413 px;
+    - находка по ходу: TEXT-блоки несут статус сегмента с первого коммита, и
+      статус-заголовок «text [completed]» рисовался над каждым ответным чанком —
+      шум; TEXT-заголовки теперь только у свёртки-гигантов (регресс
+      test_small_text_blocks_render_headerless);
+    - path-id оверрайдов внутри группы (`card#i/j`) съезжают при смене состава
+      рана — принятый трактат (тот же, что у C16).
+:** hit-rate layout-LRU, шторм sizeHint при
     `relayout_now` (touch_all всех строк) — ограничить пересчёт видимыми +/-
     N рядами, остальные отложенно.
-18. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
+19. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
     реконнекта и явный индикатор backoff-повторов.
-19. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
+20. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
     `logging` с уровнями; OPENCODE_QT_DEBUG как настройка формата.
 
 ## E. Дистрибуция и upstream
 
-20. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
+21. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
     «Установка и запуск» в README (`opencode-chat`, флаги).
-21. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
+22. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
     = конец совпадения (документация обещает «cursor holding the range»);
     `QTextLine.cursorToX` принимает позиции в масштабе layout, а не строки;
     `QFontMetrics.elidedText` схлопывает текст и при `width == advance`
