@@ -268,3 +268,48 @@ def test_giant_user_text_collapsed() -> None:
     msg = {"id": "u1", "type": "user", "text": "y " * TEXT_COLLAPSE_CHARS, "time": {"created": 1}}
     card = build_cards([msg])[0]
     assert card.blocks[0].collapsed and card.blocks[0].clickable
+
+
+# ------------------------------------------------ turn grouping (C16)
+def _interlude(mid: str, mtype: str, text: str = "") -> dict[str, Any]:
+    return {"id": mid, "type": mtype, "text": text, "time": {"created": 120}}
+
+
+def test_idle_closes_run_but_is_never_rendered() -> None:
+    msgs = [
+        _assistant("msg_a1"),
+        _interlude("msg_i1", "idle"),
+        _assistant("msg_a2"),
+    ]
+    cards = build_cards(msgs)
+    assert [c.id for c in cards] == ["msg_a1", "msg_a2"], "idle hides AND splits"
+    cards2 = build_cards([_user(), _interlude("msg_i2", "idle"), _assistant("msg_a3")])
+    assert [c.role for c in cards2] == ["user", "assistant"], "boundary idle drops silently"
+
+
+def test_compaction_and_synthetic_fold_into_the_open_card() -> None:
+    msgs = [
+        _assistant("msg_a1", [{"type": "text", "text": "one"}]),
+        _interlude("msg_c1", "compaction"),
+        _assistant("msg_a2", [{"type": "text", "text": "two"}]),
+        _interlude("msg_s1", "synthetic", "injected background"),
+        _assistant("msg_a3", [{"type": "text", "text": "three"}]),
+    ]
+    cards = build_cards(msgs)
+    assert len(cards) == 1, "one turn survives compaction/synthetic splits"
+    card = cards[0]
+    assert card.message_ids == ["msg_a1", "msg_c1", "msg_a2", "msg_s1", "msg_a3"]
+    kinds = [b.kind for b in card.blocks]
+    texts = [b.text for b in card.blocks if b.kind == BlockKind.TEXT]
+    assert texts == ["one", "two", "injected background", "three"]
+    notices = [b for b in card.blocks if b.kind == BlockKind.NOTICE]
+    assert [b.title for b in notices] == ["Compaction"]
+    assert kinds.count(BlockKind.TEXT) == 4
+
+
+def test_boundary_interludes_keep_their_own_card() -> None:
+    msgs = [_user(), _interlude("msg_c1", "compaction"), _assistant("msg_a1")]
+    cards = build_cards(msgs)
+    assert [c.role for c in cards] == ["user", "compaction", "assistant"]
+    notice = [b for b in cards[1].blocks if b.kind == BlockKind.NOTICE]
+    assert notice and notice[0].title == "[compaction]"

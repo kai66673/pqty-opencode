@@ -103,12 +103,26 @@ class MessageCard:
 
 
 # ---------------------------------------------------------------- mapper API
+#: Interlude handling (ROADMAP C16). ``idle`` is an agent-turn-end state event,
+#: not content: it closes the open assistant card but is never rendered (in
+#: real history every idle is followed by user/system, so closing matches the
+#: old split behaviour minus the noise rows). ``compaction`` (context was
+#: compressed mid-turn) and ``synthetic`` (injected background result) sit
+#: INSIDE one turn and fold into the open card as blocks; at a turn boundary
+#: (no open card) they keep their own small card.
+INTERLUDE_TYPES = frozenset({"compaction", "synthetic"})
+
+
 def build_cards(
     messages: Iterable[dict[str, Any]],
     *,
     children_by_tool: dict[str, list[MessageCard]] | None = None,
 ) -> list[MessageCard]:
     """Group normalized messages into cards.
+
+    Consecutive assistant messages merge into one card (one agent turn);
+    ``INTERLUDE_TYPES`` do not break the merge, ``idle`` closes the run but
+    renders nothing.
 
     ``children_by_tool`` maps a parent tool-call id to pre-built child-session
     cards (subagent sessions), producing nested SUBAGENT blocks.
@@ -123,10 +137,53 @@ def build_cards(
                 current = MessageCard(id=msg.get("id", ""), role="assistant")
                 cards.append(current)
             _extend_assistant_card(current, msg, children_by_tool or {})
+        elif mtype == "idle":
+            current = None
+        elif mtype in INTERLUDE_TYPES:
+            if current is not None:
+                _inject_interlude(current, msg)
+            else:
+                cards.append(_simple_card(msg))
         else:
             current = None
             cards.append(_simple_card(msg))
     return cards
+
+
+def _inject_interlude(card: MessageCard, msg: dict[str, Any]) -> None:
+    """Fold an in-run interlude message into the open assistant card.
+
+    Path-based block ids (``<card_id>#0/2``) shift for the blocks that used to
+    live in the post-interlude card - user collapse overrides on them are
+    dropped (same accepted trade-off as mid-list block removal, chat_model
+    .iter_blocks docstring).
+    """
+    mtype = msg.get("type", "")
+    text = msg.get("text") or ""
+    mid = msg.get("id", "")
+    if mid:
+        card.message_ids.append(mid)
+    if mtype == "synthetic" and text:
+        big = len(text) > TEXT_COLLAPSE_CHARS
+        card.blocks.append(
+            BlockNode(
+                kind=BlockKind.TEXT,
+                text=text,
+                clickable=big,
+                collapsed=big,
+                title=(f"injected text ({len(text)} chars)" if big else "Injected context"),
+                refs={"message_id": mid},
+            )
+        )
+    else:
+        card.blocks.append(
+            BlockNode(
+                kind=BlockKind.NOTICE,
+                title="Compaction" if mtype == "compaction" else f"[{mtype}]",
+                text=text,
+                clickable=False,
+            )
+        )
 
 
 def _ensure_plain(msg: dict[str, Any]) -> dict[str, Any]:

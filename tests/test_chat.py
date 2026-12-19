@@ -488,6 +488,69 @@ def test_current_item_frame_only_on_current_row(qapp: QApplication) -> None:
     assert on_dashes, "dashed frame must still paint accent-colored pixels"
 
 
+# ------------------------------------------------- turn grouping (C16, GUI level)
+GROUP_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+    {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 20},
+        "content": [
+            {
+                "type": "tool",
+                "id": "t1",
+                "name": "shell",
+                "state": {"status": "completed", "input": {"command": "ls"}, "output": "ok"},
+            }
+        ],
+    },
+    {"id": "msg_i1", "type": "idle", "time": {"created": 30}},
+    {"id": "msg_u2", "type": "user", "text": "again", "time": {"created": 40}},
+    {
+        "id": "msg_b1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "tool-calls",
+        "time": {"created": 50},
+        "content": [
+            {"type": "text", "text": "first half"},
+            {
+                "type": "tool",
+                "id": "t2",
+                "name": "shell",
+                "state": {"status": "completed", "input": {"command": "ls"}, "output": "ok"},
+            },
+        ],
+    },
+    {"id": "msg_c1", "type": "compaction", "time": {"created": 60}},
+    {
+        "id": "msg_b2",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 70},
+        "content": [{"type": "text", "text": "second half"}],
+    },
+]
+
+
+def test_interlude_grouping_through_store_and_model(qapp: QApplication) -> None:
+    """End-to-end (store normalizes, model rows land): idle hides and closes
+    the turn, compaction folds into the card, no '[idle]' row survives."""
+    rig = Rig(qapp, history=GROUP_HISTORY)
+    ids = [c.id for c in rig.model.cards()]
+    assert ids == ["msg_u1", "msg_a1", "msg_u2", "msg_b1"], "idle row gone; turn whole"
+    merged = rig.model.cards()[3]
+    assert len(merged.message_ids) == 3  # b1 + compaction + b2
+    titles = [b.title for b in merged.blocks if b.kind == BlockKind.NOTICE]
+    assert titles == ["Compaction"], "compaction visible inside the card"
+
+
 # ------------------------------------------------------------------ copy + hover
 def test_copy_icon_puts_block_text_in_clipboard(rig: Rig) -> None:
     tool_id = "msg_a1#2"

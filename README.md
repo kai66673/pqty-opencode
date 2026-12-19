@@ -11,7 +11,7 @@ PySide6-виджет для встраивания OpenCode-агента (V2 HTT
 | Этап | Что готово |
 |---|---|
 | 1. Сеть и Store | `server.py` (discovery shared-сервиса + ManagedServer), `api.py` (REST), `sse.py` (SSEWorker(QThread)), `store.py` (OpenCodeSessionStore: индексы, анти-гонка, reconcile, permissions, агент-стейт) |
-| 2. Маппер | `cards.py`: `build_cards()` - Turn-группировка, BlockNode (TEXT/REASONING/TOOL/DIFF/SUBAGENT/NOTICE), вложенность субагентов |
+| 2. Маппер | `cards.py`: `build_cards()` - Turn-группировка (ход цельный: compaction/synthetic склеивают, idle невидим), BlockNode (TEXT/REASONING/TOOL/DIFF/SUBAGENT/NOTICE), вложенность субагентов |
 | 4. Интерактив | `chat_widget.py`: `OpenCodeChatWidget` - combo сессий, новая сессия, индикатор стейта, Abort, ввод (Enter/Shift+Enter/Esc), permissions-плашка, sticky-scroll «↓ N», фоновый REST через QThreadPool |
 | 3. GUI-слой | `chat_model.py` (CardListModel+iter_blocks), `chat_controller.py` (ревизии, collapse, дебаунс, дифф-синхронизация), `chat_delegate.py` (LRU-кэш QTextDocument, hit-rects, копирование, markdown/Pygments/DIFF), `chat_view.py` (ChatListView + relayout) |
 | 4b. Хост-GUI | `chat_app.py` (запуск: `opencode-chat`): сайдбар сессий, строка состояния (SSE/сервер), меню — демо-хост виджета |
