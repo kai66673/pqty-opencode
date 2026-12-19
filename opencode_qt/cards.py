@@ -13,8 +13,29 @@ produces a card tree that the GUI delegate (Этап 3) will paint:
 * file tools (``edit``/``write``/``apply_patch``...) additionally get a DIFF
   block when the tool input carries a unified diff, with changed-file refs for
   click-to-open (Этап 5);
-* subagent child sessions are attached as SUBAGENT blocks with nested cards
-  (level 2+).
+* subagent child sessions are attached as SUBAGENT blocks whose ``children``
+  are the child card's L2 blocks (level 3+).
+
+Topology and terminology (fixed 2026-12-20; the code names are canonical):
+
+* L1 cards (:class:`MessageCard`) - roles are message types: ``user`` /
+  ``assistant`` (one whole turn: several merged messages, compaction/synthetic
+  interludes folded in) / ``system``, plus standalone boundary cards
+  (``role=compaction|synthetic``) for interludes outside an open turn;
+* L2 blocks (``card.blocks``, a flat list) - structural blocks TEXT (answer
+  text / injected synthetic), NOTICE (Compaction marker / Step error) and
+  ACTIVITY (a grouped run), PLUS bare step blocks (TOOL/REASONING and their
+  satellites) whenever a run is shorter than MIN_GROUP_UNITS - a lone step
+  never gets a phantom one-unit group;
+* L3 - children of ACTIVITY (the run's steps), and children of SUBAGENT
+  (the subagent card's L2 blocks grafted in);
+* deeper - grouping reruns inside child cards, so SUBAGENT -> ACTIVITY ->
+  TOOL (L3 -> L4 -> L5): depth is unbounded, bounded only by subagent
+  recursion; block ids ``<card_id>#i/j/k`` ARE the level path (collapse
+  overrides and hit tests address any depth);
+* DIFF and SUBAGENT are satellites: siblings of their TOOL block sharing
+  ``refs["tool_id"]`` - one API part unfolds into sibling blocks, never an
+  intra-block tree.
 """
 
 from __future__ import annotations
