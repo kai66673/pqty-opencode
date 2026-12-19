@@ -743,6 +743,31 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         stripe.setAlpha(230)
         painter.fillRect(QRectF(2.5, 3.5, 3.0, max(0.0, box_h - 6.0)), stripe)
 
+        # current-item frame (B4 companion): keyboard nav moves QAbstractItemView
+        # .currentIndex and the user needs to see which card is the anchor. The
+        # 2px stroke replaces the card's 1px neutral border on that row only;
+        # it is painted before the content so chips/icons overpaint it rather
+        # than being crossed by it. Solid Highlight while the view holds focus;
+        # faded + DASHED while the current is stale (focus in the input field -
+        # the common case): a palette-proof "keyboard anchor" look in the Qt
+        # focus-rect tradition, since a merely dimmed accent hue collapses into
+        # the neutral card border on dark palettes (measured channel gap ~34).
+        view = self.parent()
+        if isinstance(view, QListView) and view.currentIndex().row() == index.row():
+            frame = self._c(option, "Highlight")
+            if view.hasFocus():
+                pen = QPen(frame, 2.0)
+            else:
+                frame.setAlpha(170)
+                pen = QPen(frame, 2.0, Qt.PenStyle.CustomDashLine)
+                pen.setDashPattern([3.0, 3.0])  # pen-width units -> 6px on/off
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            # concentric with card_box under a 2px pen: path inset 0.5, radius 5
+            painter.drawRoundedRect(
+                QRectF(1.0, 1.0, float(option.rect.width()) - 2.0, box_h - 0.5), 5.0, 5.0
+            )
+
         self._paint_head(painter, lay, option)
         for entry in lay.entries:
             if entry.header is not None:

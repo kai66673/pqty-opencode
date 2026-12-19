@@ -406,6 +406,88 @@ def test_home_end_align_the_anchor_card(qapp: QApplication) -> None:
     assert bar.value() == end_target, "End aligns the anchor card's bottom with the viewport"
 
 
+# ------------------------------------------------- current-item frame (B4 follow-up)
+def _paint_all_rows_image(rig: Rig) -> "Any":
+    from PySide6.QtGui import QImage
+
+    img = QImage(720, 500, QImage.Format.Format_RGB32)
+    img.fill(rig.view.palette().color(rig.view.backgroundRole()))
+    painter = QPainter(img)
+    try:
+        for row in range(rig.model.rowCount()):
+            rig.view.delegate.paint(painter, rig.option_for(row), rig.model.index(row))
+    finally:
+        painter.end()
+    return img
+
+
+def _channel_gap(c1: Any, c2: Any) -> int:
+    return max(abs(c1.red() - c2.red()), abs(c1.green() - c2.green()), abs(c1.blue() - c2.blue()))
+
+
+def _row_top_run(img: Any, opt: Any) -> list[Any]:
+    """Pixel colors along the row slot's top border line, insets clear the
+    rounded corners."""
+    y = opt.rect.y() + 1  # frame stroke centre sits at slot top + 1
+    x0 = opt.rect.x() + 20
+    x1 = opt.rect.x() + opt.rect.width() - 20
+    return [img.pixelColor(x, y) for x in range(x0, x1)]
+
+
+def _frac_changed(run_a: list[Any], run_b: list[Any]) -> float:
+    changed = sum(1 for a, b in zip(run_a, run_b, strict=True) if _channel_gap(a, b) > 8)
+    return changed / len(run_a)
+
+
+def test_current_item_frame_only_on_current_row(qapp: QApplication) -> None:
+    """The formal current item (B4 hotkeys) renders with a distinct accent
+    frame: a solid Highlight stroke while the view holds focus, a faded dashed
+    one while the current is stale (focus in the input field), and a plain
+    neutral border on non-current rows. The dash PATTERN is asserted rather
+    than a dimmed hue: shade gaps collapse into the neutral border on dark
+    palettes, pattern gaps do not. Row 2 stays pinned at the bottom in every
+    state, so all renders share geometry; the load-time queued scroll is
+    drained first (Qt auto-sets current=0 while scrolling, hence clearing)."""
+    from PySide6.QtGui import QPalette
+
+    rig = Rig(qapp, history=KB_HISTORY)
+    v = rig.view
+    rig.app.processEvents()  # flush the load-time scroll-to-bottom singleShot
+    sel_model = v.selectionModel()  # view.setCurrentIndex refuses invalid indices
+    assert sel_model is not None
+    sel_model.clearCurrentIndex()
+    assert v.currentIndex().row() == -1, "baseline: no current item"
+    last = rig.model.rowCount() - 1
+
+    def run() -> list[Any]:
+        return _row_top_run(_paint_all_rows_image(rig), rig.option_for(last))
+
+    plain = run()
+    _key(rig, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+    v.setFocus()
+    rig.app.processEvents()
+    assert v.hasFocus() and v.currentIndex().row() == last
+    assert v.verticalScrollBar().value() == v.verticalScrollBar().maximum()
+    active = run()
+    frac = _frac_changed(plain, active)
+    assert frac > 0.9, f"solid accent frame must cover the top edge (got {frac:.2f})"
+    highlight = v.palette().color(QPalette.ColorRole.Highlight)
+    mid = active[len(active) // 2]
+    assert _channel_gap(mid, highlight) < 40, "active frame must be the accent color"
+    v.clearFocus()
+    rig.app.processEvents()
+    assert not v.hasFocus() and v.currentIndex().row() == last
+    inactive = run()
+    frac_dash = _frac_changed(plain, inactive)
+    assert 0.25 < frac_dash < 0.8, (
+        f"stale frame must be dashed, not solid/plain (got {frac_dash:.2f})"
+    )
+    # dashes carry the same accent hue (alpha-faded), so the frame stays a
+    # highlight stroke in spirit even without focus:
+    on_dashes = [c for c in inactive if _channel_gap(c, plain[0]) > 30]
+    assert on_dashes, "dashed frame must still paint accent-colored pixels"
+
+
 # ------------------------------------------------------------------ copy + hover
 def test_copy_icon_puts_block_text_in_clipboard(rig: Rig) -> None:
     tool_id = "msg_a1#2"
