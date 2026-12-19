@@ -53,10 +53,13 @@
    truncated (`cards.py`, ~360: `collapsed = status in (...) and (len(body) >
    TOOL_COLLAPSE_CHARS or truncated)`). Сделать по-умолчанию свёрнутыми все
    EDIT_TOOLS (edit/write/apply_patch/multitask_edit/multiedit/notebook_edit/
-   patch) и shell-орудия при completed/error, независимо от длины тела.
+   patch), shell-орудия и поисковые блоки (`grep`, `read`) при completed/
+   error, независимо от длины тела.
    Имена по живой истории подтверждены: `shell` (645), `edit` (221), `write`
-   (35), `read` (33) — завести константу `SHELL_TOOLS = {"shell"}`
-   (плюс `bash`/`local_shell` на всякий). Заголовок TOOL уже показывает
+   (35), `read` (33) — завести константу `COLLAPSE_BY_DEFAULT_TOOLS =
+   {"shell", "bash", "local_shell", "grep", "read", *EDIT_TOOLS}`
+   (grep в живой истории не встречался — имя из toolbox V2, при реализации
+   сверить). Заголовок TOOL уже показывает
    путь/команду и статус, тело — шум. Механика user-оверрайдов
    (`ChatController._overrides`, `toggle_collapse`) не ломается: дефолт —
    только mapper-preference. Добавить тест: короткий completed `shell`-блок
