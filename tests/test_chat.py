@@ -564,6 +564,49 @@ def test_body_pixels_actually_painted(rig: Rig) -> None:
     assert bright > 50, "block body rendered no visible text"
 
 
+# ---------------------------------------------------------------- role cues (B8)
+def test_role_reaches_layout_and_fills_differ(rig: Rig) -> None:
+    """ROADMAP B8: card role must reach the cached layout, and both roles
+    must have a fill (assistant used to paint None = viewport-transparent)."""
+    from opencode_qt.cards import MessageCard
+    from opencode_qt.chat_delegate import RecursiveCardDelegate as D
+
+    for row, expected in ((0, "user"), (1, "assistant")):
+        lay = rig.view.delegate.layout_for(rig.model.index(row), rig.option_for(row))
+        assert lay is not None and lay.role == expected
+    opt = rig.option_for(1)
+    u = D._card_fill(MessageCard(id="u", role="user"), opt)
+    a = D._card_fill(MessageCard(id="a", role="assistant"), opt)
+    assert u is not None and a is not None
+    assert u.getRgb() != a.getRgb(), "user/assistant fills must be distinguishable"
+
+
+def test_accent_stripe_distinguishes_roles_in_pixels(rig: Rig) -> None:
+    """ROADMAP B8 acceptance: the 3px left stripe is role-colored - blue for
+    user, neutral for assistant - sampled from an actual painted card."""
+    from PySide6.QtGui import QImage, QPainter
+
+    img = QImage(720, 500, QImage.Format.Format_RGB32)
+    img.fill(rig.view.palette().color(rig.view.backgroundRole()))
+    painter = QPainter(img)
+    try:
+        for row in range(rig.model.rowCount()):
+            rig.view.delegate.paint(painter, rig.option_for(row), rig.model.index(row))
+    finally:
+        painter.end()
+
+    def stripe(row: int) -> tuple[int, int, int]:
+        opt = rig.option_for(row)
+        c = img.pixel(opt.rect.x() + 4, opt.rect.y() + max(8, opt.rect.height() // 2))
+        return ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
+
+    u = stripe(0)
+    a = stripe(1)
+    assert u[2] - u[0] > 30, f"user stripe should be blue-accented, got {u}"
+    assert abs(a[2] - a[0]) < 25, f"assistant stripe should be neutral, got {a}"
+    assert u != a, "the two roles sampled identically"
+
+
 def test_dark_and_light_helper_variants() -> None:
     light = markdown_to_qthtml("```python\nx = 1\n```")
     dark = markdown_to_qthtml("```python\nx = 1\n```", dark=True)

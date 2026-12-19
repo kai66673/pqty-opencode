@@ -334,6 +334,7 @@ class _Layout:
     entries: list[_Entry]
     height: int
     fill: QColor | None
+    role: str = "assistant"
 
 
 class RecursiveCardDelegate(QStyledItemDelegate):
@@ -532,7 +533,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
                 y += nh + BLOCK_GAP
         height = max(y + CARD_PAD_BOTTOM - BLOCK_GAP, head_rect.height() + 2 * CARD_PAD_TOP)
         fill = self._card_fill(card, option)
-        return _Layout(card.id, self._head_text(card), head_rect, entries, height, fill)
+        return _Layout(card.id, self._head_text(card), head_rect, entries, height, fill, card.role)
 
     # -- document construction ---------------------------------------------------
     @staticmethod
@@ -644,20 +645,40 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         if card.role == "user":
             fill = _mix(
                 RecursiveCardDelegate._c(option, "Base"),
-                RecursiveCardDelegate._c(option, "Window"),
-                0.35,
+                RecursiveCardDelegate._c(option, "Highlight"),
+                0.82,
             )
             fill.setAlpha(200)
             return fill
-        if card.role not in ("assistant", "user"):
+        if card.role == "assistant":
+            # ROADMAP B8: assistant cards must read as cards too - a bare
+            # outline over the (possibly wallpapered) viewport was too weak
             fill = _mix(
                 RecursiveCardDelegate._c(option, "Base"),
                 RecursiveCardDelegate._c(option, "Window"),
-                0.7,
+                0.75,
             )
-            fill.setAlpha(160)
+            fill.setAlpha(120)
             return fill
-        return None
+        fill = _mix(
+            RecursiveCardDelegate._c(option, "Base"),
+            RecursiveCardDelegate._c(option, "Window"),
+            0.7,
+        )
+        fill.setAlpha(160)
+        return fill
+
+    @staticmethod
+    def _card_accent(card_role: str, option: QStyleOptionViewItem) -> QColor:
+        """ROADMAP B8 accent color per role - painted, not laid out: no
+        geometry of blocks/hit-rects changes (see _paint_head for the same
+        pure-paint trick)."""
+        if card_role == "user":
+            return RecursiveCardDelegate._c(option, "Highlight")
+        # assistant and everything else: neutral Text-based tint
+        col = RecursiveCardDelegate._c(option, "Text")
+        col.setAlpha(150)
+        return col
 
     @staticmethod
     def _status_color(option: QStyleOptionViewItem, status: str) -> QColor:
@@ -713,6 +734,12 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         # rows are NoSelection in the view (clicking used to select + scroll);
         # no selected-fill path exists by design
         painter.drawRoundedRect(card_box, 6.0, 6.0)
+        # ROADMAP B8: 3px accent stripe on the left edge, role-colored. Pure
+        # painting inside the already-clipped row slot - zero layout/hit-test
+        # impact (the stripe sits under the card's left border, x < CARD_PAD_X)
+        stripe = RecursiveCardDelegate._card_accent(lay.role, option)
+        stripe.setAlpha(230)
+        painter.fillRect(QRectF(2.5, 3.5, 3.0, max(0.0, box_h - 6.0)), stripe)
 
         self._paint_head(painter, lay, option)
         for entry in lay.entries:
@@ -743,14 +770,43 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         if self._small is None:
             return
         fsmall = QFontMetrics(self._small)
-        painter.setFont(self._small)
-        col = self._c(option, "Text")
-        col.setAlpha(150)
+        # ROADMAP B8: the leading role word ("user"/"assistant") becomes the
+        # role-colored bold badge - the head line is a fixed-height row with
+        # eliding, so the heavier weight is pure paint (head_rect comes from
+        # the layout and never moves)
+        head_font = QFont(self._small)
+        head_font.setBold(True)
+        painter.setFont(head_font)
+        col = RecursiveCardDelegate._card_accent(lay.role, option)
+        col.setAlpha(220)
         painter.setPen(col)
         text = fsmall.elidedText(lay.head_text, Qt.TextElideMode.ElideRight, lay.head_rect.width())
         _ = painter.drawText(
             lay.head_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text
         )
+        # the rest of the head (agent · model · cost · time) in the old
+        # understated style: two draws, the second skips the role word
+        remainder = lay.head_text.split("  \u00b7  ", 1)
+        if len(remainder) == 2 and remainder[1]:
+            painter.setFont(self._small)
+            dim = self._c(option, "Text")
+            dim.setAlpha(140)
+            painter.setPen(dim)
+            # badge/separator widths must be measured with the BOLD metrics the
+            # badge was painted with, or the remainder overlaps the badge
+            fbold = QFontMetrics(head_font)
+            sep_w = fbold.horizontalAdvance("  \u00b7  ")
+            badge_w = fbold.horizontalAdvance(remainder[0])
+            rest_rect = QRect(
+                lay.head_rect.left() + badge_w + sep_w,
+                lay.head_rect.top(),
+                max(20, lay.head_rect.width() - badge_w - sep_w),
+                lay.head_rect.height(),
+            )
+            rest = fsmall.elidedText(remainder[1], Qt.TextElideMode.ElideRight, rest_rect.width())
+            _ = painter.drawText(
+                rest_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, rest
+            )
 
     def _paint_header(
         self, painter: QPainter, entry: _Entry, lay: _Layout, option: QStyleOptionViewItem
