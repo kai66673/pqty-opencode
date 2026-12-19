@@ -22,5 +22,9 @@ jobs:
           path: dist/
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          # explicit patterns: uv puts a housekeeping `.gitignore` inside dist/,
+          # a bare `dist/*` would publish it as a release asset (v0.1.1 did)
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
           generate_release_notes: true
