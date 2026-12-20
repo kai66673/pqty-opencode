@@ -157,6 +157,8 @@ class FakeClient:
         #: per-session REST call counters (cache-effectiveness tests)
         self.message_calls: dict[str, int] = {}
         self.fetch_delay: float = fetch_delay
+        #: when True, paged fetches explode (older-page retry tests)
+        self.fail_pages: bool = False
         self.child_calls: dict[str, int] = {}
         self.message_map: dict[str, dict[str, Any]] = dict(message_map or {})
         self.permissions: list[dict[str, Any]] = list(permissions)
@@ -179,6 +181,42 @@ class FakeClient:
             for event in self.during_fetch_events:
                 self.store._on_raw_event(copy.deepcopy(event))
         return result
+
+    def list_messages_page(
+        self,
+        sid: str,
+        *,
+        limit: int = 100,
+        cursor: str | None = None,
+        order: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Paging mirror of V2 (lazy history, item 10): pages are newest
+        first, ``cursor.next`` walks further BACK; a ``p<hi>`` cursor is the
+        exclusive upper bound into the chronological list (order is fixed by
+        the first request, so ``order``+``cursor`` never mix - the fake just
+        ignores a stray order with a cursor like the server effectively does).
+        """
+        self.message_calls[sid] = self.message_calls.get(sid, 0) + 1
+        if self.fail_pages:
+            raise RuntimeError("page fetch boom")
+        full = self.child_histories.get(sid, self.history)
+        hi = int(cursor[1:]) if cursor else len(full)
+        lo = max(0, hi - limit)
+        page = list(reversed(full[lo:hi]))
+        return copy.deepcopy(page), f"p{lo}" if lo > 0 else None
+
+    def list_messages_tail(
+        self, sid: str, *, limit: int = 200
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        self.message_calls[sid] = self.message_calls.get(sid, 0) + 1
+        if self.fetch_delay:  # stay inside the async-load window on purpose
+            time.sleep(self.fetch_delay)
+        full = self.child_histories.get(sid, self.history)
+        hi, lo = len(full), max(0, len(full) - limit)
+        if self.store is not None and sid not in self.child_histories:
+            for event in self.during_fetch_events:
+                self.store._on_raw_event(copy.deepcopy(event))
+        return copy.deepcopy(full[lo:hi]), f"p{lo}" if lo > 0 else None
 
     def get_message(self, sid: str, mid: str) -> dict[str, Any]:
         return copy.deepcopy(self.message_map.get(mid, {}))

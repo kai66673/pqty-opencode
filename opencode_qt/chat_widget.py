@@ -60,7 +60,7 @@ from .context import (
     build_attachments,
     file_attachment,
 )
-from .store import AgentState, OpenCodeSessionStore
+from .store import HISTORY_WINDOW, AgentState, OpenCodeSessionStore
 
 
 def _fmt_tokens(n: int) -> str:
@@ -91,7 +91,8 @@ class _FetchSignals(QObject):
 
 
 class _HistoryFetchSignals(QObject):
-    finished = Signal(str, object, object, object, object)  # sid, msgs, perms, forms, error
+    finished = Signal(str, object, object, object, object, object)
+    # sid, msgs (tail window), perms, forms, older-cursor, error
 
 
 class _HistoryTask(QRunnable):
@@ -105,13 +106,42 @@ class _HistoryTask(QRunnable):
 
     def run(self) -> None:
         try:
-            messages = self._store.client.list_messages(self._sid)
+            # lazy history: fetch the newest window, keep the older-page cursor
+            messages, older = self._store.client.list_messages_tail(self._sid, limit=HISTORY_WINDOW)
             permissions = self._store.client.list_permissions(self._sid)
             forms = self._store.client.list_forms(self._sid)
             error: str | None = None
         except Exception as exc:
-            messages, permissions, forms, error = None, None, None, str(exc)
-        self.signals.finished.emit(self._sid, messages, permissions, forms, error)
+            messages, permissions, forms, older, error = None, None, None, None, str(exc)
+        self.signals.finished.emit(self._sid, messages, permissions, forms, older, error)
+
+
+class _OlderFetchSignals(QObject):
+    finished = Signal(str, object, object, object, object)
+    # sid, cursor-used, page, next-cursor, error
+
+
+class _OlderTask(QRunnable):
+    """One older history page; REST only on a pool thread (item 10). The page
+    is handed back to ``store.apply_older_page`` on the store's thread."""
+
+    def __init__(self, client: Any, session_id: str, cursor: str, limit: int) -> None:
+        super().__init__()
+        self._client = client
+        self._sid = session_id
+        self._cursor = cursor
+        self._limit = limit
+        self.signals = _OlderFetchSignals()
+
+    def run(self) -> None:
+        try:
+            page, next_cursor = self._client.list_messages_page(
+                self._sid, limit=self._limit, cursor=self._cursor
+            )
+            error = ""
+        except Exception as exc:
+            page, next_cursor, error = None, None, str(exc)
+        self.signals.finished.emit(self._sid, self._cursor, page, next_cursor, error)
 
 
 class _ListTask(QRunnable):
@@ -703,7 +733,7 @@ class OpenCodeChatWidget(QWidget):
         self._pool = QThreadPool.globalInstance()
         # strong refs: PySide drops the Python wrapper (and its signals
         # QObject) of a QRunnable once our own refs die, even mid-run
-        self._tasks: set[_HistoryTask | _ListTask | _PromptTask] = set()
+        self._tasks: set[_HistoryTask | _ListTask | _PromptTask | _OlderTask] = set()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -754,6 +784,8 @@ class OpenCodeChatWidget(QWidget):
         root.addWidget(self.view, 1)
         # click-to-open (Этап 5.3): delegate -> view -> widget public signal
         _ = self.view.fileRequested.connect(self.fileRequested.emit)
+        # lazy history (item 10): pool-thread REST, applied via the store
+        self.view.set_older_fetcher(self._start_older_fetch)
 
         self.permissions = PermissionsBar(store, self)
         _ = store.permissionAsked.connect(self._on_permission_event)
@@ -901,7 +933,9 @@ class OpenCodeChatWidget(QWidget):
         self.stop_btn.setEnabled(False)
         self.sessionChanged.emit("")
 
-    def _spawn(self, task: _HistoryTask | _ListTask | _PromptTask, handler: object) -> None:
+    def _spawn(
+        self, task: _HistoryTask | _ListTask | _PromptTask | _OlderTask, handler: object
+    ) -> None:
         self._tasks.add(task)
 
         def _release(*_args: object) -> None:
@@ -912,14 +946,16 @@ class OpenCodeChatWidget(QWidget):
         self._pool.start(task)
 
     def _on_history(
-        self, sid: str, messages: Any, permissions: Any, forms: Any, error: Any
+        self, sid: str, messages: Any, permissions: Any, forms: Any, older: Any, error: Any
     ) -> None:
         if sid != self._sid:  # a newer switch won the race
             return
         if error:
             self._show_error(str(error))
             return
-        prefetched = (messages, permissions, forms) if messages is not None else None
+        prefetched = (
+            (messages, permissions, forms, older) if messages is not None else None
+        )  # 4-tuple: windowed tail + the older-page cursor (item 10)
         self._store.load_session(sid, prefetched=prefetched)  # type: ignore[arg-type]
         if self._store.is_loaded(sid):
             # already loaded before: load_session returns silently (no
@@ -928,6 +964,37 @@ class OpenCodeChatWidget(QWidget):
         self._refresh_state()
         self._refresh_ctx()
         self.view.scroll_to_bottom()
+
+    # -- lazy history (ROADMAP item 10) ------------------------------------------
+    def _start_older_fetch(self) -> None:
+        """Older-page strategy injected into the view: reserve the page
+        (store-side single-flight guard), run the REST on the pool; the page
+        is applied on the main thread by ``_on_older``."""
+        sid = self._sid
+        if sid is None:
+            return
+        reserved = self._store.begin_older_fetch(sid)
+        if reserved is None:
+            return
+        cursor, limit = reserved
+        self._spawn(_OlderTask(self._store.client, sid, cursor, limit), self._on_older)
+
+    def _on_older(self, sid: str, cursor: Any, page: Any, next_cursor: Any, error: Any) -> None:
+        # applies to ANY session the store still tracks (a page for a
+        # switched-away session lands in that session's window just fine; a
+        # deleted/reloaded session is dropped by the store's cursor guard)
+        _ = self._store.apply_older_page(
+            sid, str(cursor), page, next_cursor, error=str(error) if error else None
+        )
+
+    def can_load_older(self) -> bool:
+        """True while an older history page is reachable for the open session."""
+        return self._controller.has_older()
+
+    def load_older_messages(self) -> None:
+        """Public nudge: fetch one older page now (the view auto-prefetches
+        on its own when the user nears the top)."""
+        self.view.load_older_now()
 
     # -- context-window meter ---------------------------------------------------
     def _on_usage_tick(self, session_id: str) -> None:

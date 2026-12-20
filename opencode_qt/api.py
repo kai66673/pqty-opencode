@@ -12,7 +12,10 @@ Key operations used by the widget:
   empty body; live probe 2.6.4; ``PUT`` is not routed)
 * ``DELETE /api/session/{id}``              - delete (204; SSE then emits
   ``session.renamed`` / ``session.deleted`` - live probe 2.6.4)
-* ``GET  /api/session/{id}/message``        - message history (content parts)
+* ``GET  /api/session/{id}/message``        - message history (content parts;
+  cursor pagination: default order ``desc`` (newest first), ``cursor.next``
+  continues in the first request's order, ``limit`` <= 200, ``order``+``cursor``
+  together is 400 - see ``list_messages_tail``/``list_messages_page``)
 * ``POST /api/session/{id}/prompt``         - queue a user message, start agent
   (returns immediately - "async" in V1 terms)
 * ``POST /api/session/{id}/interrupt``      - stop generation ("abort" in V1 terms)
@@ -32,6 +35,10 @@ import httpx
 from .server import ServerInfo
 
 DEFAULT_MESSAGE_PAGE = 100
+#: server-side hard cap of the ``limit`` query param on ``…/message``
+#: (live probe 2.6.6: ``limit=250`` -> InvalidRequestError
+#: "Expected a value less than or equal to 200")
+MAX_MESSAGE_PAGE = 200
 
 
 class OpenCodeAPIError(RuntimeError):
@@ -202,6 +209,40 @@ class OpenCodeClient:
         return set(payload.get("data", {}).keys())
 
     # -- messages ------------------------------------------------------------
+    def list_messages_page(
+        self,
+        session_id: str,
+        *,
+        limit: int = DEFAULT_MESSAGE_PAGE,
+        order: str | None = None,
+        cursor: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """One page of history: ``(items, next_cursor_or_None)``.
+
+        Live-probed on 2.6.6: the default order is ``desc`` (newest first);
+        the cursor object carries ``{previous, next}`` and ``next`` continues
+        in the ORDER OF THE FIRST REQUEST (the cursor embeds it) - so walking
+        ``next`` after an ``order=desc`` page walks older and older messages.
+        ``order``+``cursor`` together is 400, hence ``order`` is only sent
+        when there is no cursor; ``limit`` is capped at 200 server-side.
+        """
+        params: dict[str, Any] = {"limit": str(min(limit, MAX_MESSAGE_PAGE))}
+        if not cursor and order:  # the server rejects order + cursor together
+            params["order"] = order
+        if cursor:
+            params["cursor"] = cursor
+        payload = self._get(f"/api/session/{session_id}/message", params).json()
+        return payload.get("data", []), (payload.get("cursor") or {}).get("next")
+
+    def list_messages_tail(
+        self, session_id: str, *, limit: int = MAX_MESSAGE_PAGE
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Newest ``limit`` messages in chronological order, plus the cursor
+        that walks further BACK (``None`` when the tail already reaches the
+        session start) - the lazy-history entry point (ROADMAP item 10)."""
+        page, older = self.list_messages_page(session_id, limit=limit, order="desc")
+        return list(reversed(page)), older
+
     def list_messages(
         self,
         session_id: str,
@@ -214,15 +255,10 @@ class OpenCodeClient:
         out: list[dict[str, Any]] = []
         cursor: str | None = None
         while len(out) < max_total:
-            params: dict[str, Any] = {"limit": str(min(limit, max_total - len(out)))}
-            if not cursor:  # the server rejects order + cursor together
-                params["order"] = order
-            if cursor:
-                params["cursor"] = cursor
-            payload = self._get(f"/api/session/{session_id}/message", params).json()
-            page = payload.get("data", [])
+            page, cursor = self.list_messages_page(
+                session_id, limit=min(limit, max_total - len(out)), order=order, cursor=cursor
+            )
             out.extend(page)
-            cursor = (payload.get("cursor") or {}).get("next")
             if not cursor or not page:
                 break
         return out

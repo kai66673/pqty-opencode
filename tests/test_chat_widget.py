@@ -1318,3 +1318,77 @@ def test_real_drag_enter_on_input_is_accepted(tmp_path: Path, wrig: WRig) -> Non
     # never sees them - this is what a real X11 drag does too)
     QApplication.sendEvent(wrig.widget.input.viewport(), ev_)
     assert ev_.isAccepted(), "acceptDrops + hasUrls: the input must accept file drags"
+
+
+# ------------------------------------------------- lazy history (ROADMAP item 10)
+def test_background_open_loads_window_with_older_pending(qapp: QApplication) -> None:
+    rig = WRig(qapp, n_messages=250)
+    try:
+        rig.widget.set_session("ses_1", background=True)
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 200), (
+            "a 250-message session opens with the 200-message tail window"
+        )
+        assert rig.widget.can_load_older() is True
+        assert rig.client.message_calls["ses_1"] == 1, "one tail fetch, no full walk"
+    finally:
+        rig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_scroll_up_triggers_pool_fetch_and_prepends(qapp: QApplication) -> None:
+    rig = WRig(qapp, n_messages=250)
+    try:
+        rig.widget.set_session("ses_1", background=True)
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 200)
+        # offscreen cold load can leave the view without a laid-out scroll
+        # range: valueChanged would not fire at all and the prefetch never
+        # arms - force the layout and wait for the range (as Rig's settle does)
+        rig.widget.view.relayout_now()
+        assert rig.wait_until(lambda: rig.bar.maximum() > 0), "scroll geometry settled"
+        rig.bar.setValue(0)  # the user is at the top of the window
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 250, timeout_ms=4000), (
+            "the older page arrives via the pool path"
+        )
+        assert rig.client.message_calls["ses_1"] == 2, "tail + exactly one older page"
+        cards = rig.widget._controller.model.cards()
+        assert cards[0].id == "msg_h0" and cards[-1].id == "msg_h249"
+        assert rig.widget.can_load_older() is False
+        rig.wait(150)
+        assert len(rig.widget._controller.model.cards()) == 250, "no runaway refetching"
+    finally:
+        rig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_public_load_older_messages(wrig: WRig) -> None:
+    """The embedder-facing nudge works on the default 40-message fake:
+    the window already reached the session start, so nothing is pending."""
+    wrig.open()
+    assert wrig.widget.can_load_older() is False
+    wrig.widget.load_older_messages()
+    wrig.wait(100)
+    assert wrig.widget.view.model().rowCount() == 40
+
+
+def test_older_page_for_switched_away_session_still_lands(qapp: QApplication) -> None:
+    """The in-flight page belongs to its session, not to whatever is open:
+    the store merges it there; the open view stays untouched."""
+    rig = WRig(qapp, n_messages=250)
+    try:
+        rig.widget.set_session("ses_1", background=True)
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 200)
+        reserved = rig.store.begin_older_fetch("ses_1")
+        assert reserved is not None
+        cursor, limit = reserved
+        page, nxt = rig.client.list_messages_page("ses_1", limit=limit, cursor=cursor)
+        rig.widget.new_session()  # switch away mid-fetch
+        assert rig.wait_until(lambda: rig.widget.session_id not in (None, "ses_1"))
+        rig.store.apply_older_page("ses_1", cursor, page, nxt)
+        assert rig.store.is_loaded("ses_1")
+        assert len(rig.store.plain_messages("ses_1")) == 250
+        assert rig.widget.view.model().rowCount() != 250, (
+            "the switched-away session's page must not leak into the open view"
+        )
+    finally:
+        rig.window.deleteLater()
+        qapp.processEvents()

@@ -9,9 +9,10 @@ Bridges ``OpenCodeSessionStore`` -> ``CardListModel``:
   sight because cached/rebuilt card objects are mutable;
 * computes a cheap per-card *revision* (kind/title/status/text length/collapse
   bits); a revision change is what triggers ``dataChanged`` + layout rebuild;
-* diffs the rebuilt list into minimal model signals - append tail / remove
-  tail / in-place row replacements; only session switches (or mid-list
-  divergence) do a full reset, so scroll position survives streaming;
+* diffs the rebuilt list into minimal model signals - append tail / insert
+  head (lazy-history pages, ROADMAP item 10) / remove tail / in-place row
+  replacements; only session switches (or mid-list divergence) do a full
+  reset, so scroll position survives streaming and older pages;
 * debounces store notifications (~70 ms) so SSE delta storms cause one
   rebuild, not hundreds;
 * card-level fold (C20): the mapper's default for giant finished turns plus
@@ -101,6 +102,7 @@ class ChatController(QObject):
 
         _ = store.messageChanged.connect(self._on_message)
         _ = store.historyLoaded.connect(self._on_history)
+        _ = store.historyPrepended.connect(self._on_history_prepended)
         _ = store.permissionAsked.connect(self._on_permission_asked)
         _ = store.permissionResolved.connect(self._on_permission_resolved)
         # agent-state transitions move the mapper's turn_live exemption: the
@@ -129,6 +131,19 @@ class ChatController(QObject):
         if session_id and load:
             self._store.load_session(session_id)  # historyLoaded -> sync
 
+    # -- lazy history (ROADMAP item 10) ---------------------------------------------
+    def has_older(self) -> bool:
+        """True while older pages of the current session are reachable."""
+        return bool(self._session_id) and self._store.has_older(self._session_id or "")
+
+    def load_older(self) -> int:
+        """Synchronously fetch+prepend one older page (embedders without a
+        background pool; :class:`OpenCodeChatWidget` prefetches on a pool
+        thread and applies through the store, arriving here via signal)."""
+        if not self._session_id:
+            return 0
+        return self._store.load_older(self._session_id)
+
     # -- refresh scheduling ----------------------------------------------------
     def schedule(self, *, immediate: bool = False) -> None:
         if not self._session_id:
@@ -151,6 +166,10 @@ class ChatController(QObject):
             self.schedule()
 
     def _on_history(self, sid: str) -> None:
+        if sid == self._session_id:
+            self.schedule(immediate=True)
+
+    def _on_history_prepended(self, sid: str, _count: int) -> None:
         if sid == self._session_id:
             self.schedule(immediate=True)
 
@@ -244,6 +263,12 @@ class ChatController(QObject):
             model.append_rows(cards, revisions)
             return
 
+        # lazy history (ROADMAP item 10): older pages keep the old rows in
+        # place - a full reset would jump the scroll and drop the view's
+        # prepend anchoring, so try the structural pass first
+        if self._apply_prepended(cards, revisions):
+            return
+
         # longest common id-prefix: rows there can only be content edits
         i = 0
         changed: list[int] = []
@@ -266,6 +291,61 @@ class ChatController(QObject):
             model.replace_row(row, cards[row], revisions[cards[row].id])
         if changed:
             model.touch_rows(changed)
+
+    def _apply_prepended(self, cards: list[MessageCard], revisions: dict[str, int]) -> bool:
+        """Structural pass for older pages: the old card run must survive as a
+        contiguous block inside the new list (ids unique per rebuild, so at
+        most one offset matches). The single tolerated exception is a RE-KEYED
+        head: the window started mid-turn, and an older page merges that stub
+        into the turn's real first card (card ids follow the first message).
+
+        Handles prepend and prepend+tail-append (a streaming flush landing in
+        the same debounce window as the page). Returns False for any other
+        shape - the caller then falls back to the prefix diff/reset.
+        """
+        model = self.model
+        old_ids = [c.id for c in model.cards()]
+        new_ids = [c.id for c in cards]
+        n = len(old_ids)
+        if n == 0 or new_ids == old_ids or len(new_ids) < n - 1:
+            return False
+        j, drop_head = -1, 0
+        for cand in range(len(new_ids) - n + 1):
+            if new_ids[cand : cand + n] == old_ids:
+                j, drop_head = cand, 0
+                break
+        if j < 0 and n >= 2:
+            m = n - 1
+            for cand in range(len(new_ids) - m + 1):
+                if new_ids[cand : cand + m] == old_ids[1:]:
+                    j, drop_head = cand, 1
+                    break
+        if j < 0:
+            return False
+
+        prefix = cards[:j]
+        tail = cards[j + n :] if not drop_head else cards[j + n - 1 :]
+        if not drop_head:
+            model.insert_rows(0, prefix, revisions)
+        else:
+            # insert the older cards + merged turn card just after the stub,
+            # then drop the stub head (its content now lives in the merged card)
+            model.insert_rows(1, prefix, revisions)
+            model.remove_rows(0, 1)
+        if tail:
+            model.append_rows(tail, revisions)
+
+        # content edits can ride along with the page: re-check the surviving run
+        touched: list[int] = []
+        for i in range(drop_head, n):
+            row = j + i - drop_head
+            cid = old_ids[i]
+            if cid in revisions and revisions[cid] != model.revision_of(cid):
+                model.replace_row(row, cards[row], revisions[cid])
+                touched.append(row)
+        if touched:
+            model.touch_rows(touched)
+        return True
 
     # -- delegate callbacks -----------------------------------------------------
     def toggle_collapse(self, block_id: str) -> None:

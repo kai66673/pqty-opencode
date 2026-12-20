@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from fakes import CHILD_HISTORY, CHILD_SESSION, FakeClient, ev
+from fakes import CHILD_HISTORY, CHILD_SESSION, FakeClient, ev, long_history
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QContextMenuEvent, QKeyEvent, QMouseEvent, QPainter, QPixmap
 from PySide6.QtTest import QTest
@@ -70,10 +70,43 @@ class Rig:
         app.processEvents()
         # make the resize-relayout deterministic, then ignore load-time signals
         self.view.relayout_now()
+        # cold-load settle (pre-existing order flake): rows first get
+        # estimate-sized slots and the paint -> layoutStale -> debounced
+        # touch chain heals them - but on offscreen the chain pumps
+        # unreliably, freezing the view with healed visualRects yet a stale
+        # indexAt grid, so click/menu hit tests miss the bottom of a card.
+        # layoutChanged forces the full reflow a real desktop gets from
+        # post-show resize/expose; then poll until the view is self-consistent.
+        _ = self.model.layoutChanged.emit()
+        for _ in range(120):  # <= ~1.2 s; usually settles on the first pass
+            QTest.qWait(10)
+            app.processEvents()
+            if self._hit_geometry_settled():
+                break
         self.load_inserted = list(self.inserted)
         self.inserted.clear()
         self.removed.clear()
         self.changed.clear()
+
+    def _hit_geometry_settled(self) -> bool:
+        """Do the view's laid-out row slots agree with the delegate's exact
+        layouts for every row touching the viewport? (Off-screen rows are
+        estimate-sized by the C10b design - not the hit-test path.)"""
+        view = self.view
+        vp_h = view.viewport().height()
+        for row in range(self.model.rowCount()):
+            idx = self.model.index(row)
+            vr = view.visualRect(idx)
+            if vr.isNull() or vr.bottom() < 0 or vr.top() >= vp_h:
+                continue
+            lay = view.delegate.layout_for(idx, view.item_option(idx))
+            if lay is None:
+                continue
+            if vr.height() != lay.height + 1:
+                return False
+            if view.indexAt(vr.bottomLeft() + QPoint(4, -3)).row() != row:
+                return False
+        return True
 
     def option_for(self, row: int):
         return self.view.item_option(self.model.index(row))
@@ -2305,3 +2338,137 @@ def test_giant_tail_turn_folds_only_when_execution_goes_idle(qapp: QApplication)
     rig.store._on_raw_event(ev("e4", "session.execution.succeeded", {"sessionID": "ses_1"}))
     QTest.qWait(settle)
     assert turn().collapsed, "final fold lands when the session goes idle"
+
+
+# ------------------------------------------------- lazy history (ROADMAP item 10)
+def _settle(rig: Rig, pred, timeout_ms: int = 1500) -> bool:
+    """Pump the loop (qWait + processEvents) until pred() or the deadline:
+    the lazy-history timers are debounced and coexist with the view's own
+    posted-event stream, so fixed short waits are flaky."""
+    for _ in range(timeout_ms // 25 + 2):
+        QTest.qWait(25)
+        rig.app.processEvents()
+        if pred():
+            return True
+    return pred()
+
+
+def test_older_page_prepends_rows_without_model_reset(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=long_history(250))
+    resets: list[int] = []
+    _ = rig.model.modelReset.connect(lambda: resets.append(1))
+    old_ids = [c.id for c in rig.model.cards()]
+    assert len(old_ids) == 200 and old_ids[0] == "msg_h50"
+
+    assert rig.controller.load_older() == 50  # synchronous fetch path
+
+    new_ids = [c.id for c in rig.model.cards()]
+    assert new_ids == [f"msg_h{i}" for i in range(50)] + old_ids
+    assert not resets, "scroll safety: an older page never resets the model"
+    assert rig.inserted == [(0, 49)], "head insert only"
+    assert not rig.removed
+
+
+def test_older_page_merging_a_partial_turn_rekeys_the_head(qapp: QApplication) -> None:
+    turn_hist: list[dict[str, object]] = [
+        {"id": "msg_u1", "type": "user", "text": "one", "time": {"created": 10}},
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 11},
+            "content": [{"type": "text", "text": "part 1"}],
+        },
+        {
+            "id": "msg_a2",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 12},
+            "content": [{"type": "text", "text": "part 2"}],
+        },
+        {
+            "id": "msg_a3",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 13},
+            "content": [{"type": "text", "text": "part 3"}],
+        },
+        {"id": "msg_u2", "type": "user", "text": "two", "time": {"created": 20}},
+    ]
+    rig = Rig(qapp, history=turn_hist)  # type: ignore[arg-type]
+    # reopen the same session with a window starting mid-turn: [a2, a3, u2]
+    rig.store.load_session("ses_1", force=True, window=3)
+    assert [c.id for c in rig.model.cards()] == ["msg_a2", "msg_u2"]
+    assert rig.view.can_load_older() is True
+    rig.inserted.clear()
+    rig.removed.clear()
+    resets: list[int] = []
+    _ = rig.model.modelReset.connect(lambda: resets.append(1))
+
+    assert rig.controller.load_older() == 2  # the [u1, a1] half
+
+    # the stub head merged back into the turn's real first card, older cards
+    # landed in front - and the model still never reset
+    assert [c.id for c in rig.model.cards()] == ["msg_u1", "msg_a1", "msg_u2"]
+    merged = rig.model.card_at(1)
+    assert merged is not None and merged.message_ids == ["msg_a1", "msg_a2", "msg_a3"]
+    assert not resets, "the re-key path inserts + removes, never resets"
+    assert rig.inserted == [(1, 2)]
+    assert rig.removed == [(0, 0)]
+
+
+def test_older_page_keeps_the_read_position_anchored(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=long_history(450))  # window 200: rows h250..h449
+    bar = rig.view.verticalScrollBar()
+    assert bar.maximum() > 0, "rows must overflow the offscreen viewport"
+    assert rig.view.can_load_older() is True
+    # park mid-list, out of the prefetch zone, so the trigger itself is tested
+    captured: list[tuple[str, int]] = []
+
+    def fetch_with_snapshot() -> None:
+        rig.view.doItemsLayout()  # settle geometry, then snapshot (as the view's
+        # own anchor capture does): a programmatic setValue desyncs indexAt
+        row = rig.view.indexAt(QPoint(24, 4)).row()
+        assert row >= 0
+        card = rig.model.card_at(row)
+        assert card is not None
+        captured.append((card.id, rig.view.visualRect(rig.model.index(row, 0)).top()))
+        rig.controller.load_older()  # synchronous apply inside the fetch window
+
+    rig.view.set_older_fetcher(fetch_with_snapshot)
+    bar.setValue(300)  # inside OLDER_PREFETCH_PX -> exactly one queued page
+
+    assert _settle(rig, lambda: rig.model.rowCount() == 400), "the trigger fired once"
+    assert _settle(rig, lambda: bar.value() > 300), (
+        "the scroll range grew upward and the anchor restored the value"
+    )
+    assert captured, "the fetcher ran exactly once"
+    anchor_id, anchor_top = captured[0]
+    row = rig.model.row_of(anchor_id)
+    assert row >= 0
+    got_top = rig.view.visualRect(rig.model.index(row, 0)).top()
+    # tolerance = two row spacings: QListView's follow-up Adjust pass nudges
+    # the value a little after our restore (the content itself holds its place)
+    assert abs(got_top - anchor_top) <= 12, "the anchor card held its place"
+    assert rig.view.indexAt(QPoint(24, 4)).row() == row, "it stayed the top visible card"
+
+
+def test_scroll_to_top_prefetches_one_page_per_burst(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=long_history(450))  # 200 window, older in 200-pages
+    bar = rig.view.verticalScrollBar()
+    assert bar.maximum() > 0
+    # Ctrl+Home lands in the prefetch zone (view has no fetcher -> sync path)
+    _key(rig, Qt.Key.Key_Home, Qt.KeyboardModifier.ControlModifier)
+    assert _settle(rig, lambda: rig.model.rowCount() == 400), "one burst pulls exactly one page"
+    # anchoring parked us at the previous top (row 200, far below the zone):
+    # no runaway auto-fetch chain
+    _settle(rig, lambda: True, timeout_ms=150)
+    assert rig.model.rowCount() == 400
+    bar.setValue(0)  # the user climbs to the true top: the next page arrives
+    assert _settle(rig, lambda: rig.model.rowCount() == 450)
+    assert rig.view.can_load_older() is False
+    _settle(rig, lambda: True, timeout_ms=150)
+    assert rig.model.rowCount() == 450, "an exhausted cursor fetches nothing further"

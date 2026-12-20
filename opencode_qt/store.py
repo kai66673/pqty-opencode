@@ -57,6 +57,11 @@ from .sse import SSEWorker
 BUFFER_LIMIT = 4000
 #: How many SSE event ids we remember to drop duplicates (bounded LRU).
 SEEN_LIMIT = 8192
+#: Lazy history (ROADMAP item 10): messages loaded around session open, and the
+#: page size when walking older. 200 is the server's hard ``limit`` cap
+#: (live probe 2.6.6); a 200-message tail also fills any sane viewport, so
+#: the lazy view never looks empty.
+HISTORY_WINDOW = 200
 
 #: Tool names that modify files (candidate diff blocks in the mapper).
 FILE_TOOLS = {
@@ -87,6 +92,14 @@ class StoreClient(Protocol):
     """
 
     def list_messages(self, session_id: str, /) -> list[dict[str, Any]]: ...
+
+    def list_messages_tail(
+        self, session_id: str, /, *, limit: int
+    ) -> tuple[list[dict[str, Any]], str | None]: ...
+
+    def list_messages_page(
+        self, session_id: str, /, *, limit: int, cursor: str
+    ) -> tuple[list[dict[str, Any]], str | None]: ...
 
     def get_message(self, session_id: str, message_id: str, /) -> dict[str, Any]: ...
 
@@ -176,6 +189,7 @@ class OpenCodeSessionStore(QObject):
     messageChanged: Signal = Signal(str, str)  # sessionID, messageID
     usageUpdated: Signal = Signal(str)  # sessionID (session-cumulative cost/tokens)
     historyLoaded: Signal = Signal(str)  # sessionID
+    historyPrepended: Signal = Signal(str, int)  # sessionID, prepended record count
     agentStateChanged: Signal = Signal(str, str)  # sessionID, AgentState value
     permissionAsked: Signal = Signal(dict)  # Permission.Request payload
     permissionResolved: Signal = Signal(str, str)  # sessionID, requestID
@@ -199,6 +213,11 @@ class OpenCodeSessionStore(QObject):
         self._order: dict[str, list[str]] = {}
         self._loaded: set[str] = set()
         self._loading: dict[str, bool] = {}
+        #: sessionID -> cursor to the NEXT OLDER history page (``None`` = the
+        #: load already reached the session start / the session is not loaded)
+        self._older: dict[str, str | None] = {}
+        #: sessions whose older-page fetch is in flight (one page at a time)
+        self._older_busy: set[str] = set()
         #: events buffered per session while its history is loading
         self._buffer: dict[str, deque[dict[str, Any]]] = {}
         #: active during buffer replay: messageID -> {"text": n, "reasoning": n}
@@ -331,25 +350,37 @@ class OpenCodeSessionStore(QObject):
         *,
         force: bool = False,
         prefetched: tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]
+        | tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str | None]
         | None = None,
+        window: int | None = HISTORY_WINDOW,
     ) -> None:
         """Fetch history while buffering concurrent SSE events, then replay.
 
-        ``prefetched`` (messages, permissions, forms) lets a background fetcher
-        hand over REST results so the main thread only does local work.
+        Lazy history (ROADMAP item 10): by default only the newest ``window``
+        messages are fetched (``order=desc`` page) and the server's ``next``
+        cursor is remembered for ``load_older``; pass ``window=None`` for the
+        old full-history walk.
+
+        ``prefetched`` (messages, permissions, forms[, older-cursor]) lets a
+        background fetcher hand over REST results so the main thread only does
+        local work; a bare 3-tuple is read as a full (unwindowed) history.
         """
         if session_id in self._loaded and not force:
             return
         self._loading[session_id] = True
         buffer = self._buffer.setdefault(session_id, deque(maxlen=BUFFER_LIMIT))
         if prefetched is not None:
-            history, prefetched_permissions, prefetched_forms = prefetched
+            history, prefetched_permissions, prefetched_forms = prefetched[:3]
+            older = prefetched[3] if len(prefetched) > 3 else None
             forms_snapshot: list[dict[str, Any]] | None = list(prefetched_forms)
         else:
             prefetched_permissions = None
             forms_snapshot = None
             try:
-                history = self._client.list_messages(session_id)
+                if window is None:
+                    history, older = self._client.list_messages(session_id), None
+                else:
+                    history, older = self._client.list_messages_tail(session_id, limit=window)
             except Exception as exc:
                 _ = self._loading.pop(session_id, None)
                 self.storeError.emit(f"history load failed for {session_id}: {exc}")
@@ -364,6 +395,7 @@ class OpenCodeSessionStore(QObject):
             except Exception as exc:
                 self.storeError.emit(f"form fetch failed for {session_id}: {exc}")
         self._apply_history(session_id, history)
+        self._older[session_id] = older  # ``None``: the window reaches the start
         snapshot = self._snapshot_kind_counts(history)
         _ = self._loading.pop(session_id, None)
         pending_events = list(buffer)
@@ -413,6 +445,64 @@ class OpenCodeSessionStore(QObject):
 
     def is_loaded(self, session_id: str) -> bool:
         return session_id in self._loaded
+
+    # -- lazy history (ROADMAP item 10) ------------------------------------------
+    def has_older(self, session_id: str) -> bool:
+        """True while an older history page is reachable via the load cursor."""
+        return bool(self._older.get(session_id))
+
+    def begin_older_fetch(self, session_id: str) -> tuple[str, int] | None:
+        """Reserve one older-page fetch: ``(cursor, limit)`` for a worker task
+        (REST only - the task must not touch store state), or ``None`` when
+        there is nothing to fetch / one page is already in flight."""
+        cursor = self._older.get(session_id)
+        if not cursor or session_id not in self._loaded or session_id in self._older_busy:
+            return None
+        self._older_busy.add(session_id)
+        return cursor, HISTORY_WINDOW
+
+    def apply_older_page(
+        self,
+        session_id: str,
+        cursor: str,
+        page: list[dict[str, Any]] | None,
+        next_cursor: str | None,
+        *,
+        error: str | None = None,
+    ) -> int:
+        """Merge a worker-fetched older page (prepend at the head); returns the
+        number of records prepended. A failed fetch keeps the cursor (retry is
+        possible); a page that raced a session reload (its cursor is no longer
+        current) is dropped - only the busy flag is cleared."""
+        if session_id not in self._older_busy:
+            return 0
+        self._older_busy.discard(session_id)
+        if error is not None:
+            self.storeError.emit(f"older history load failed for {session_id}: {error}")
+            return 0
+        if page is None or self._older.get(session_id) != cursor:
+            return 0  # stale: the session was (re)loaded under the fetch
+        count = self._prepend_history(session_id, page)
+        # advance the walk; stop on an empty/exhausted or stuck cursor
+        self._older[session_id] = next_cursor if page and next_cursor != cursor else None
+        if count:
+            self.historyPrepended.emit(session_id, count)
+        return count
+
+    def load_older(self, session_id: str) -> int:
+        """Synchronous older page fetch (embedders without a background pool;
+        :class:`OpenCodeChatWidget` runs the REST on its QThreadPool instead)."""
+        reserved = self.begin_older_fetch(session_id)
+        if reserved is None:
+            return 0
+        cursor, limit = reserved
+        try:
+            page, next_cursor = self._client.list_messages_page(
+                session_id, limit=limit, cursor=cursor
+            )
+        except Exception as exc:
+            return self.apply_older_page(session_id, cursor, None, None, error=str(exc))
+        return self.apply_older_page(session_id, cursor, page, next_cursor)
 
     def list_models(self, *, force: bool = False) -> list[dict[str, Any]]:
         if self._model_cache is None or force:
@@ -523,6 +613,9 @@ class OpenCodeSessionStore(QObject):
         id (server ids are never reused, but hosts may re-load) starts clean."""
         self._client.delete_session(session_id)
         _ = self._messages.pop(session_id, None)
+        _ = self._order.pop(session_id, None)
+        _ = self._older.pop(session_id, None)
+        self._older_busy.discard(session_id)
         _ = self._child_list_cache.pop(session_id, None)
         self._running.discard(session_id)
         _ = self._permissions.pop(session_id, None)
@@ -707,6 +800,19 @@ class OpenCodeSessionStore(QObject):
             order.append(raw.get("id", ""))
         self._messages[sid] = bucket
         self._order[sid] = order
+
+    def _prepend_history(self, sid: str, page: list[dict[str, Any]]) -> int:
+        """Merge an OLDER page (server order: newest first) under the head of
+        the loaded window. Existing records win on id collision: a racing
+        cursor can only overlap, never regress a live or snapshot record."""
+        bucket = self._messages.setdefault(sid, {})
+        order = self._order.setdefault(sid, [])
+        fresh = [raw for raw in reversed(page) if raw.get("id", "") not in bucket]
+        for raw in fresh:
+            rec = normalize_raw(raw)
+            bucket[rec.id] = rec
+        order[:0] = [raw.get("id", "") for raw in fresh]
+        return len(fresh)
 
     @staticmethod
     def _snapshot_kind_counts(history: list[dict[str, Any]]) -> dict[str, dict[str, int]]:

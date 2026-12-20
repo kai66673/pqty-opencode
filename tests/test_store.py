@@ -18,6 +18,7 @@ from fakes import (
     FakeClient,
     FakeFormAPIError,
     ev,
+    long_history,
 )
 
 from opencode_qt.store import AgentState, OpenCodeSessionStore
@@ -508,3 +509,156 @@ def test_delete_purges_in_memory_session_state(make_store) -> None:
     assert store.plain_messages("ses_1") == [], "records of a dead session are dropped"
     assert store.agent_state("ses_1") is AgentState.IDLE
     assert store.pending_permissions("ses_1") == []
+
+
+# ------------------------------------------------- lazy history (ROADMAP item 10)
+def test_windowed_load_keeps_older_cursor(make_store) -> None:
+    store = make_store(FakeClient(history=long_history(250)))
+    store.load_session("ses_1")
+    msgs = store.plain_messages("ses_1")
+    assert len(msgs) == 200, "open loads the tail window, not the walk"
+    assert msgs[0]["id"] == "msg_h50" and msgs[-1]["id"] == "msg_h249"
+    assert store.has_older("ses_1") is True
+
+
+def test_small_session_has_no_older_cursor(make_store) -> None:
+    store = make_store(FakeClient())
+    store.load_session("ses_1")
+    assert store.has_older("ses_1") is False, "a window that reaches the start ends the walk"
+
+
+def test_window_none_walks_the_full_history(make_store) -> None:
+    store = make_store(FakeClient(history=long_history(250)))
+    store.load_session("ses_1", window=None)
+    assert len(store.plain_messages("ses_1")) == 250
+    assert store.has_older("ses_1") is False
+
+
+def test_load_older_walks_back_to_the_session_start(make_store) -> None:
+    store = make_store(FakeClient(history=long_history(250)))
+    seen: list[tuple[str, int]] = []
+
+    def _rec(sid: str, n: int) -> None:
+        seen.append((sid, n))
+
+    _ = store.historyPrepended.connect(_rec)
+    store.load_session("ses_1")
+    assert store.load_older("ses_1") == 50
+    msgs = store.plain_messages("ses_1")
+    assert len(msgs) == 250
+    assert [m["id"] for m in msgs[:2]] == ["msg_h0", "msg_h1"], "chronological head order"
+    assert seen == [("ses_1", 50)]
+    assert store.has_older("ses_1") is False
+    assert store.load_older("ses_1") == 0, "an exhausted cursor walks no further"
+
+
+def test_prepend_never_regresses_a_live_record(make_store) -> None:
+    store = make_store(FakeClient(history=long_history(250)))
+    store.load_session("ses_1")
+    # an id from the OLDER page arrives live first (racing cursor overlap):
+    # the page record must be skipped, the live record stays where it is
+    store._on_raw_event(
+        ev(
+            "ov1",
+            "session.inbox.enqueued",
+            {
+                "sessionID": "ses_1",
+                "inboxID": "msg_h10",
+                "item": {"type": "user", "payload": {"text": "LIVE-VERSION"}},
+            },
+            created=99999,
+        )
+    )
+    assert store.load_older("ses_1") == 49, "existing ids are skipped on prepend"
+    order = store._order["ses_1"]
+    assert order.count("msg_h10") == 1, "no duplicate id in the display order"
+    assert store._messages["ses_1"]["msg_h10"].text == "LIVE-VERSION"
+    assert order[-1] == "msg_h10", "the live version keeps the tail spot the event gave it"
+
+
+def test_older_fetch_error_keeps_the_cursor_for_retry(make_store) -> None:
+    client = FakeClient(history=long_history(250))
+    store = make_store(client)
+    store.load_session("ses_1")
+    errors: list[str] = []
+    _ = store.storeError.connect(errors.append)
+    client.fail_pages = True
+    assert store.load_older("ses_1") == 0
+    assert any("older history load failed" in e for e in errors)
+    assert store.has_older("ses_1"), "cursor kept: scrolling up again can retry"
+    client.fail_pages = False
+    assert store.load_older("ses_1") == 50, "retry after a transient failure works"
+
+
+def test_older_page_racing_a_reload_is_dropped(make_store) -> None:
+    client = FakeClient(history=long_history(250))
+    store = make_store(client)
+    store.load_session("ses_1")
+    reserved = store.begin_older_fetch("ses_1")
+    assert reserved is not None
+    cursor, _limit = reserved
+    # the session history moved under the in-flight fetch, then was reloaded
+    client.history = long_history(300)
+    store.load_session("ses_1", force=True)
+    stale = [{"id": "msg_OLD", "type": "user", "text": "from the past", "time": {"created": 1}}]
+    assert store.apply_older_page("ses_1", cursor, stale, "p0") == 0, "stale cursor -> drop"
+    assert all(m["id"] != "msg_OLD" for m in store.plain_messages("ses_1"))
+    assert store.load_older("ses_1") == 100, "busy released: fresh cursor fetches fresh page"
+
+
+def test_begin_older_fetch_is_single_flight(make_store) -> None:
+    store = make_store(FakeClient(history=long_history(250)))
+    store.load_session("ses_1")
+    assert store.begin_older_fetch("ses_1") is not None
+    assert store.begin_older_fetch("ses_1") is None, "one page at a time per session"
+    assert store.load_older("ses_1") == 0, "the reservation also blocks the sync path"
+
+
+def test_live_tail_events_survive_an_older_page(make_store) -> None:
+    client = FakeClient(history=long_history(250))
+    store = make_store(client)
+    store.load_session("ses_1")
+    reserved = store.begin_older_fetch("ses_1")
+    assert reserved is not None
+    cursor, limit = reserved
+    store._on_raw_event(
+        ev(
+            "lv1",
+            "session.inbox.enqueued",
+            {
+                "sessionID": "ses_1",
+                "inboxID": "msg_live",
+                "item": {"type": "user", "payload": {"text": "LIVE-TAIL"}},
+            },
+            created=99999,
+        )
+    )
+    page, nxt = client.list_messages_page("ses_1", limit=limit, cursor=cursor)
+    assert store.apply_older_page("ses_1", cursor, page, nxt) == 50
+    order = store._order["ses_1"]
+    assert order[0] == "msg_h0", "the page landed at the head"
+    assert order[-1] == "msg_live", "the live tail was not pushed around"
+    assert len(order) == 251  # 200 window + 1 live + 50 older
+
+
+def test_delete_session_drops_pagination_state(make_store) -> None:
+    store = make_store(FakeClient(history=long_history(250)))
+    store.load_session("ses_1")
+    assert store.begin_older_fetch("ses_1") is not None  # reserved, never applied
+    store.delete_session("ses_1")
+    assert store.has_older("ses_1") is False
+    assert store.apply_older_page("ses_1", "p200", [{"id": "x", "type": "user"}], None) == 0
+
+
+def test_prefetched_tail_tuple_threads_the_older_cursor(make_store) -> None:
+    # the widget's background path: the 4-tuple carries the cursor straight
+    # into the store (a bare 3-tuple stays the legacy full-history shape)
+    store = make_store(FakeClient(history=long_history(250)))
+    tail = long_history(250)[50:]
+    store.load_session("ses_1", prefetched=(tail, [], [], "p50"))
+    assert store.is_loaded("ses_1")
+    assert store.has_older("ses_1") is True
+    assert store.load_older("ses_1") == 50
+    legacy = make_store(FakeClient(history=long_history(250)))
+    legacy.load_session("ses_1", prefetched=(long_history(250), [], []))
+    assert legacy.has_older("ses_1") is False, "3-tuple = full history, no walk pending"

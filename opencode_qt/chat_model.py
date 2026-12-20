@@ -5,8 +5,9 @@
 
 Each row is one card of the current session. The model itself is a dumb
 container: the ChatController diffs rebuilt cards into the smallest set of
-model signals (append / remove-tail / dataChanged), and this class only
-provides the begin/end mutators plus the custom roles the delegate reads:
+model signals (append / insert-head / remove-tail / dataChanged), and this
+class only provides the begin/end mutators plus the custom roles the
+delegate reads:
 
 * ``CardRole``     - the ``MessageCard`` object for the row
 * ``RevisionRole`` - the controller-computed revision int (changes whenever
@@ -119,14 +120,23 @@ class CardListModel(QAbstractListModel):
         _ = self.endResetModel()
 
     def append_rows(self, cards: Iterable[MessageCard], revisions: dict[str, int]) -> None:
+        self.insert_rows(len(self._rows), cards, revisions)
+
+    def insert_rows(
+        self, pos: int, cards: Iterable[MessageCard], revisions: dict[str, int]
+    ) -> None:
+        """Insert rows before ``pos`` (prepend for lazy history pages, item 10)."""
         cards = list(cards)
         if not cards:
             return
-        first = len(self._rows)
+        first = max(0, min(pos, len(self._rows)))
         _ = self.beginInsertRows(QModelIndex(), first, first + len(cards) - 1)
-        self._rows.extend(cards)
+        self._rows[first:first] = cards
         self._revisions.update({c.id: revisions.get(c.id, 0) for c in cards})
         _ = self.endInsertRows()
+
+    def prepend_rows(self, cards: Iterable[MessageCard], revisions: dict[str, int]) -> None:
+        self.insert_rows(0, cards, revisions)
 
     def remove_rows(self, start: int, count: int) -> None:
         if count <= 0:

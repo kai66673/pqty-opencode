@@ -7,7 +7,10 @@ view re-queries heights for the new width. Also owns the right-click context
 menu (C19): the action set is composed per hit target - block -> card ->
 empty viewport - reusing the delegate's layout for hit testing. A folded
 turn card (C20) paints head + one synthetic summary line whose entry id is
-the bare card id, so clicks and menus address the card, not a block.
+the bare card id, so clicks and menus address the card, not a block. Lazy
+history (ROADMAP item 10): nearing the top, the view requests the next older
+page and anchors the read position across the head insertion (capture while
+the model is intact, re-anchor once the new rows are laid out).
 """
 
 from __future__ import annotations
@@ -41,6 +44,16 @@ RELAYOUT_DEBOUNCE_MS = 120
 #: flagged them (one model signal per scroll burst, not per row)
 STALE_TOUCH_DEBOUNCE_MS = 80
 STICKY_SLACK_PX = 40
+#: lazy history (ROADMAP item 10): how close to the top of the scroll a page
+#: of older messages starts prefetching (a few cards of lead time)
+OLDER_PREFETCH_PX = 600
+#: debounce for both halves of the lazy-history cycle (request the page /
+#: re-anchor after it lands); 0ms variants proved flaky under a busy view
+OLDER_LOAD_DEBOUNCE_MS = 25
+#: how many card ids from the top edge act as anchor candidates when an older
+#: page re-keys the window's head card (C16: a mid-turn window start merges
+#: into the turn's first card); the first candidate still present wins
+_ANCHOR_CANDIDATES = 4
 
 
 class ChatListView(QListView):
@@ -104,10 +117,29 @@ class ChatListView(QListView):
         _ = self._down_btn.clicked.connect(self._jump_to_bottom)
         bar = self.verticalScrollBar()
         self._bar_max: int = 0
-        _ = bar.valueChanged.connect(lambda _v: self._update_badge())  # pyright: ignore[reportUnknownLambdaType]
+        _ = bar.valueChanged.connect(self._on_bar_value)
         _ = bar.rangeChanged.connect(self._on_range_changed)
         # model() is set above; stubs type it non-None, the guard is noise
         _ = self.model().rowsInserted.connect(self._on_rows_inserted)
+        # lazy history (ROADMAP item 10): remember the read position right
+        # before an older page splices in, re-anchor once the new rows laid out
+        self._older_fetcher: Callable[[], None] | None = None
+        self._older_pending: bool = False
+        self._anchor_ids: list[str] = []
+        self._anchor_top_px: int = 0
+        # 25ms debounce timers (not 0ms: a zero-interval timer started from
+        # inside the model-change cascade can starve behind the view's own
+        # posted-event stream - empirically it fired only much later)
+        self._older_load_timer: QTimer = QTimer(self)
+        self._older_load_timer.setSingleShot(True)
+        self._older_load_timer.setInterval(OLDER_LOAD_DEBOUNCE_MS)
+        _ = self._older_load_timer.timeout.connect(self._load_older)
+        self._older_restore_timer: QTimer = QTimer(self)
+        self._older_restore_timer.setSingleShot(True)
+        self._older_restore_timer.setInterval(OLDER_LOAD_DEBOUNCE_MS)
+        _ = self._older_restore_timer.timeout.connect(self._restore_anchor)
+        _ = self.model().rowsAboutToBeInserted.connect(self._capture_anchor)
+        _ = self.model().modelReset.connect(self._clear_anchor)
         # C10: the delegate's layout cache must cover the live working set -
         # a budget below the row count makes the LRU evict layouts QListView
         # is about to ask for again (thrash + resize storms). Just re-aim the
@@ -148,6 +180,10 @@ class ChatListView(QListView):
         self._delegate.set_layout_budget(len(rows))
 
     def _on_rows_inserted(self, _parent: QModelIndex, first: int, last: int) -> None:
+        if self._anchor_ids:
+            # rows exist but are not laid out yet: re-anchor once the view has
+            # settled them (the 0ms debounce coalesces one restore per batch)
+            self._older_restore_timer.start()
         pinned = self._pinned and self._is_pinned()
         if pinned:
             # rows exist but the view has not laid them out yet: scroll now to
@@ -195,6 +231,105 @@ class ChatListView(QListView):
             )
             self._down_btn.show()
             self._down_btn.raise_()
+
+    # -- lazy history (ROADMAP item 10) -------------------------------------------
+    def set_older_fetcher(self, fetcher: Callable[[], None] | None) -> None:
+        """Inject the older-page strategy: the bundled widget runs the REST
+        prefetch on a QThreadPool; left unset, the view fetches synchronously
+        through the controller (fine for embedders without a pool)."""
+        self._older_fetcher = fetcher
+
+    def can_load_older(self) -> bool:
+        """True while the store reports an older page for this session."""
+        return self._controller.has_older()
+
+    def load_older_now(self) -> None:
+        """Force one older page right now (host affordance, tests)."""
+        self._older_pending = False
+        self._load_older()
+
+    def _on_bar_value(self, _value: int) -> None:
+        self._update_badge()
+        self._maybe_load_older()
+
+    def _maybe_load_older(self) -> None:
+        if self._older_pending or self.verticalScrollBar().value() > OLDER_PREFETCH_PX:
+            return
+        if not self._controller.has_older():
+            return
+        self._older_pending = True
+        # get out of the scrollbar signal: applying the page mutates the model,
+        # and the model mutates the scrollbar - Qt dislikes that re-entrancy
+        self._older_load_timer.start()
+
+    def _load_older(self) -> None:
+        if self._older_pending:
+            self._older_pending = False
+        if self._older_fetcher is not None:
+            self._older_fetcher()
+        else:
+            _ = self._controller.load_older()
+
+    # -- read-position anchoring across older pages (item 10) --------------------
+    def _capture_anchor(self, _parent: QModelIndex, first: int, _last: int) -> None:
+        """Rows spliced ABOVE the last row shift the viewport unless anchored:
+        while the model is still intact, remember the topmost visible cards'
+        ids and how far the top card's top sits above the viewport (usually a
+        negative px offset)."""
+        if self._anchor_ids or self._is_pinned():
+            return
+        if first >= self.model().rowCount() - 1:
+            return  # tail append: the read position does not move
+        # a scrollbar jump invalidates the view's row-coordinate table until
+        # the next layout pass - probing without it can miss every row
+        # (empirically indexAt -> -1 right after a programmatic setValue)
+        _ = self.doItemsLayout()
+        vp = self.viewport().rect()
+        row = self.indexAt(QPoint(vp.left() + 24, vp.top() + 4)).row()
+        if row < 0:  # a card edge under the probe: try the center
+            row = self.indexAt(vp.center()).row()  # PySide6 stubs want an arg
+        if row < 0:
+            return
+        cards = self._controller.model.cards()
+        self._anchor_ids = [c.id for c in cards[row : row + _ANCHOR_CANDIDATES]]
+        if not self._anchor_ids:
+            return
+        self._anchor_top_px = self.visualRect(self.model().index(row, 0)).top()
+
+    def _clear_anchor(self, *_: Any) -> None:
+        self._anchor_ids = []
+        self._anchor_top_px = 0
+
+    def _restore_anchor(self) -> None:
+        """Put the anchor card back where it was: QListView keeps the scrollbar
+        VALUE on a head insertion, which visually pushes the read content down
+        out of the window (the classic reversed-chat jump). Heights are only
+        settled after the view lays the new rows out, hence the deferred call.
+        A candidate list covers the one structural exception: the window's
+        head card re-keys when an older page merges it into its turn."""
+        ids, top_px = self._anchor_ids, self._anchor_top_px
+        self._anchor_ids = []
+        self._anchor_top_px = 0
+        if not ids:
+            return
+        model = self._controller.model
+        row = -1
+        for i, cid in enumerate(ids):
+            row = model.row_of(cid)
+            if row >= 0:
+                if i:  # only the original card may keep the sub-card offset
+                    top_px = 0
+                break
+        if row < 0:
+            return  # every candidate is gone: leave the position alone
+        # the view's own layout pass may still sit behind our singleShot -
+        # without settled geometry scrollTo cannot see the new rows at all
+        self.doItemsLayout()
+        idx = model.index(row, 0)
+        self.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtTop)
+        if top_px:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() - top_px)
 
     # -- keyboard navigation (ROADMAP B4) --------------------------------------
     def _anchor_row(self) -> int:

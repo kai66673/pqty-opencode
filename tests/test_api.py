@@ -63,3 +63,50 @@ def test_delete_session_accepts_204() -> None:
 
     _client(handler).delete_session("ses_9")
     assert seen == ["DELETE /api/session/ses_9"]
+
+
+# ------------------------------------------------- lazy history paging (item 10)
+def test_list_messages_tail_requests_desc_window_and_returns_chronological() -> None:
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        # server shape (live-probed 2.6.6): newest first + cursor.next walks back
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "m3"}, {"id": "m2"}], "cursor": {"next": "CUR-OLD"}},
+        )
+
+    msgs, older = _client(handler).list_messages_tail("ses_1", limit=2)
+    assert seen == [{"limit": "2", "order": "desc"}]
+    assert [m["id"] for m in msgs] == ["m2", "m3"], "chronological for the store"
+    assert older == "CUR-OLD"
+
+
+def test_list_messages_page_sends_cursor_without_order() -> None:
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json={"data": [{"id": "m1"}], "cursor": {}})
+
+    # order is offered but must be dropped: order+cursor together is 400
+    page, older = _client(handler).list_messages_page(
+        "ses_1", limit=100, cursor="CUR-OLD", order="asc"
+    )
+    assert seen == [{"limit": "100", "cursor": "CUR-OLD"}]
+    assert [m["id"] for m in page] == ["m1"]
+    assert older is None
+
+
+def test_list_messages_paging_caps_limit_at_the_server_hard_stop() -> None:
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json={"data": [], "cursor": {}})
+
+    _ = _client(handler).list_messages_tail("ses_1", limit=500)
+    assert seen == [{"limit": "200", "order": "desc"}], (
+        "2.6.6 rejects limit>200 with InvalidRequestError"
+    )
