@@ -15,7 +15,7 @@ PySide6-виджет для встраивания OpenCode-агента (V2 HTT
 | 4. Интерактив | `chat_widget.py`: `OpenCodeChatWidget` - combo сессий, новая сессия, индикатор стейта, Abort, ввод (Enter/Shift+Enter/Esc), permissions-плашка, плашка ответа на вопросы агента (FormsBar), sticky-scroll «↓ N», фоновый REST через QThreadPool |
 | 3. GUI-слой | `chat_model.py` (CardListModel+iter_blocks), `chat_controller.py` (ревизии, collapse, дебаунс, дифф-синхронизация), `chat_delegate.py` (LRU-кэш QTextDocument, hit-rects, копирование, markdown/Pygments/DIFF), `chat_view.py` (ChatListView + relayout) |
 | 4b. Хост-GUI | `chat_app.py` (запуск: `opencode-chat`): сайдбар сессий, строка состояния (SSE/сервер), меню — демо-хост виджета |
-| 5. Интеграция | `context.py` (`ChatContextProvider`/`build_attachments`), вложения в send (`files[]`) + полоса чипов с toggle; click-to-open: `fileRequested(path, line)` (линки в TEXT/TOOL, path-чипы TOOL/DIFF, чипы вложений `📎` в USER-карточках); хост `chat_app.py`: док «Файл» (подсветка строки) + provider из выделения вьюера |
+| 5. Интеграция | `context.py` (`ChatContextProvider`/`build_attachments`), вложения в send (`files[]`) + полоса чипов с toggle и пользовательскими аттачами (📎-выбор, drag&drop, ✕/«очистить», автоочистка после отправки); click-to-open: `fileRequested(path, line)` (линки в TEXT/TOOL, path-чипы TOOL/DIFF, чипы вложений `📎` в USER-карточках); хост `chat_app.py`: док «Файл» (подсветка строки) + provider из выделения вьюера |
 
 Статус зафиксирован тегом `v0.1.0` (101 тест, ruff/format/basedpyright чистые).
 План доработок: [ROADMAP.md](ROADMAP.md); разбор геометрических граблей вью и
@@ -128,6 +128,14 @@ edit · done — all wrapped»), клик по ней разворачивает
 Внутренние свёртки (группы шагов, tool-блоки) — независимый слой: свёртка
 карточки их не трогает и разворот восстанавливает всё как было.
 
+К чип-полосе над полем ввода можно прикрепить свои файлы: кнопка 📎
+(несколько за раз, диалог запоминает последнюю папку) или перетаскивание
+файлов прямо на поле ввода. Каждый файл — чип с крестиком ✕ (убрать
+навсегда), рядом кнопка «очистить» (убрать все); лимит — 12 файлов. После
+того как сообщение с файлами принято сервером, вложения очищаются сами;
+при ошибке отправки черновик остаётся для ретрая. Файлы за пределами папки
+сессии тоже работают — сервер читает их и передаёт агенту.
+
 Когда агент задаёт вопрос (`question`-тул), в транскрипте он печатается
 диалогом — заголовок и варианты ответов, выбранные помечены ✓, невыбранные
 остаются видны (·). Пока ответ не дан, над полем ввода появляется плашка
@@ -151,6 +159,7 @@ edit · done — all wrapped»), клик по ней разворачивает
 | `fileRequested(path, line)` | клик по пути/линку в карточке — хост открывает файл (демо открывает свой док «Файл») |
 | `agentStateChanged(state)` | состояние агента текущей сессии (`idle` / `running` / `waiting_permission` / `waiting_form` — `AgentState.value`) |
 | `promptFinished(message_id, error)` | отправленный через виджет промпт завершён; `error == ""` — успех |
+| `attachmentsChanged()` | черновик прикреплённых файлов изменился (atтач/✕/очистка/автоочистка после отправки) |
 
 **Хост → чат (методы)**
 
@@ -161,6 +170,7 @@ edit · done — all wrapped»), клик по ней разворачивает
 | `send()` | отправка того, что в поле ввода |
 | `input_text()` / `set_input_text(text)` | прочитать/предзаполнить поле ввода |
 | `set_context_provider(provider, policy)` | тянуть контекст из редактора хоста (см. `ChatContextProvider`, `ContextPolicy`) |
+| `attach_files(paths)` / `attached_files()` / `remove_attached_file(path)` / `clear_attached_files()` | пользовательские аттачи: прикрепить (можно несколько), посмотреть черновик, убрать один, убрать все (C23) |
 | `pending_attachments()` | что уйдёт в ближайшей отправке |
 | `abort()` | прервать текущий ход агента |
 

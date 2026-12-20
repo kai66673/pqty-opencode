@@ -89,6 +89,14 @@ def _label(path: str) -> str:
     return os.path.basename(path.rstrip("/")) or path
 
 
+def file_attachment(path: str) -> ContextAttachment:
+    """Send-ready attachment for one user-picked local file (C23): an
+    absolute ``file://`` URI. Server side verified live: ``file://`` files
+    outside the session directory are read and injected into the prompt."""
+    abspath = os.path.abspath(os.path.expanduser(path))
+    return ContextAttachment(_file_uri(abspath), _label(abspath), "file", abspath)
+
+
 def build_attachments(
     provider: ChatContextProvider, policy: ContextPolicy | None = None
 ) -> list[ContextAttachment]:

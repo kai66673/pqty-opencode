@@ -17,16 +17,18 @@ thread.
 from __future__ import annotations
 
 import itertools
+import os
 import time
 from collections.abc import Iterable
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -44,7 +46,13 @@ from PySide6.QtWidgets import (
 
 from .chat_controller import ChatController
 from .chat_view import ChatListView
-from .context import ChatContextProvider, ContextAttachment, ContextPolicy, build_attachments
+from .context import (
+    ChatContextProvider,
+    ContextAttachment,
+    ContextPolicy,
+    build_attachments,
+    file_attachment,
+)
 from .store import AgentState, OpenCodeSessionStore
 
 
@@ -156,6 +164,8 @@ class _PromptTask(QRunnable):
 class ChatInput(QPlainTextEdit):
     sendRequested = Signal()
     abortRequested = Signal()
+    #: absolute local paths dropped onto the input (C23: user file attachments)
+    filesDropped = Signal(list)
 
     def __init__(self, parent: Any | None = None) -> None:
         super().__init__(parent)
@@ -163,6 +173,13 @@ class ChatInput(QPlainTextEdit):
             "Вопрос агенту… Enter — отправить, Shift+Enter — строка, Esc — abort"
         )
         self.setFixedHeight(64)
+        # C23: drop files straight onto the input to attach them. The events
+        # are gated by the scroll area's viewport (QAbstractScrollArea
+        # ignores drags unless its viewport accepts them); QPlainTextEdit is
+        # not an item view, so no drag-drop mode exists - acceptDrops plus
+        # our overrides do the work.
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
@@ -174,6 +191,29 @@ class ChatInput(QPlainTextEdit):
             self.abortRequested.emit()
             return
         super().keyPressEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        md = event.mimeData()
+        if md.hasUrls() and any(u.isLocalFile() for u in md.urls()):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        md = event.mimeData()
+        if md.hasUrls() and any(u.isLocalFile() for u in md.urls()):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        md = event.mimeData()
+        paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+        if paths:
+            self.filesDropped.emit(paths)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
 
 
 # ---------------------------------------------------------------- permissions bar
@@ -638,6 +678,9 @@ class OpenCodeChatWidget(QWidget):
     #: a prompt submitted through this widget finished: (message_id, error;
     #: error is "" on success). Lets a programmatic sender await outcomes
     promptFinished = Signal(str, str)
+    #: the user-attachment draft changed (C23): the widget has re-rendered
+    #: its chips - hosts mirroring the state just need to re-read attached_files()
+    attachmentsChanged = Signal()
 
     def __init__(
         self,
@@ -717,17 +760,42 @@ class OpenCodeChatWidget(QWidget):
         root.addWidget(self.forms)
 
         # host-context chips strip (Этап 5.2): shows the attachments a send
-        # would carry; each chip toggles its attachment off/on for this send
+        # would carry; each chip toggles its attachment off/on for this send.
+        # C23 rides on the same strip: a 📎 button (file picker, multi-select)
+        # and dropped files become USER attachments - removable chips with ✕,
+        # auto-cleared after a send is accepted by the server.
         self.chips_bar = QFrame(self)
         self.chips_bar.setObjectName("context-chips")
         self._chips_lay = QHBoxLayout(self.chips_bar)
         self._chips_lay.setContentsMargins(8, 2, 8, 2)
         self._chips_lay.setSpacing(6)
+        self.attach_btn = QToolButton(self.chips_bar)
+        self.attach_btn.setObjectName("attach-button")
+        self.attach_btn.setText("📎")
+        self.attach_btn.setAccessibleName("attach-files")
+        self.attach_btn.setToolTip(
+            "Прикрепить файлы к следующему сообщению (можно несколько или перетащить)"
+        )
+        _ = self.attach_btn.clicked.connect(self._pick_attachments)
+        self._chips_lay.insertWidget(0, self.attach_btn)
+        self._attach_clear_btn = QToolButton(self.chips_bar)
+        self._attach_clear_btn.setObjectName("clear-attachments-button")
+        self._attach_clear_btn.setText("очистить")
+        self._attach_clear_btn.setAccessibleName("clear-attachments")
+        self._attach_clear_btn.setToolTip("Убрать все прикреплённые файлы")
+        self._attach_clear_btn.setVisible(False)
+        _ = self._attach_clear_btn.clicked.connect(self.clear_attached_files)
         self.chips_bar.setVisible(False)
         root.addWidget(self.chips_bar)
         self._context_provider: ChatContextProvider | None = None
         self._context_policy = ContextPolicy()
         self._chips_off: set[tuple[str, str]] = set()  # (kind, uri) toggled off
+        # C23: the user-attachment draft (ordered absolute paths). It is a
+        # per-widget draft: survives session switches, dies on a successful
+        # send (or the ✕ / clear).
+        self._user_files: list[str] = []
+        self._user_files_set: set[str] = set()
+        self._attach_last_dir: str = os.path.expanduser("~")
         self._chips_timer = QTimer(self)  # debounce after input edits
         self._chips_timer.setSingleShot(True)
         self._chips_timer.setInterval(400)
@@ -739,6 +807,7 @@ class OpenCodeChatWidget(QWidget):
         self.input = ChatInput(self)
         self.input.sendRequested.connect(self.send)
         self.input.abortRequested.connect(self.abort)
+        _ = self.input.filesDropped.connect(self.attach_files)  # C23 drag & drop
         _ = self.input.textChanged.connect(lambda: self._chips_timer.start())
         root.addWidget(self.input)
 
@@ -978,35 +1047,55 @@ class OpenCodeChatWidget(QWidget):
         self._refresh_chips()
 
     def pending_attachments(self) -> list[ContextAttachment]:
-        """Attachments the current send would carry (chips minus toggles)."""
-        if self._context_provider is None:
-            return []
-        return [
-            a
-            for a in build_attachments(self._context_provider, self._context_policy)
-            if (a.kind, a.uri) not in self._chips_off
-        ]
+        """Attachments the current send would carry: user picks first, then
+        provider context (chips minus toggles, minus paths the user already
+        attached themselves)."""
+        others = (
+            [
+                a
+                for a in build_attachments(self._context_provider, self._context_policy)
+                if (a.kind, a.uri) not in self._chips_off
+                and (a.path is None or a.path not in self._user_files_set)
+            ]
+            if self._context_provider is not None
+            else []
+        )
+        return self._pending_user_attachments() + others
 
     def _apply_base_dir(self, session_id: str | None) -> None:
         directory = self._store.session_directory(session_id or "") if session_id else None
         self.view.set_base_dir(directory or self._store.directory)
 
     def _refresh_chips(self) -> None:
+        # tear down only the dynamic chips; the persistent 📎 button and the
+        # "очистить" button live for the widget's lifetime (deleting them per
+        # rebuild would leave dangling wrappers)
+        persistent = (self.attach_btn, self._attach_clear_btn)
         while self._chips_lay.count() > 0:
             item = self._chips_lay.takeAt(0)
             if item is None:
                 break
             widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
+            if widget is None or widget in persistent:
+                continue  # persistent buttons are re-inserted below
+            # immediate unlink: deleteLater alone would leave stale children
+            # visible to findChildren until the next loop pass
+            widget.setParent(None)
+            widget.deleteLater()
         provider = self._context_provider
-        if provider is None:
-            self.chips_bar.setVisible(False)
-            return
-        attachments = build_attachments(provider, self._context_policy)
-        live = {(a.kind, a.uri) for a in attachments}
-        self._chips_off &= live
-        for a in attachments:
+        provider_attachments: list[ContextAttachment] = []
+        if provider is not None:
+            provider_attachments = build_attachments(provider, self._context_policy)
+            # a user-attached file supersedes the provider's own chip for the
+            # same path (one chip, one way to remove it)
+            provider_attachments = [
+                a
+                for a in provider_attachments
+                if a.path is None or a.path not in self._user_files_set
+            ]
+        for a in self._pending_user_attachments():
+            self._chips_lay.addWidget(self._make_close_chip(a))
+        for a in provider_attachments:
             key = (a.kind, a.uri)
             chip = QToolButton(self.chips_bar)
             chip.setCheckable(True)
@@ -1016,14 +1105,84 @@ class OpenCodeChatWidget(QWidget):
             chip.setToolTip(f"{a.kind}: {tip}" if len(tip) < 200 else f"{a.kind}: {tip[:80]}…")
             _ = chip.toggled.connect(lambda on, k=key: self._on_chip_toggled(k, on))
             self._chips_lay.addWidget(chip)
+        self._attach_clear_btn.setVisible(bool(self._user_files))
+        self._chips_lay.addWidget(self._attach_clear_btn)
         self._chips_lay.addStretch(1)
-        self.chips_bar.setVisible(bool(attachments))
+        self.chips_bar.setVisible(bool(provider_attachments or self._user_files))
+
+    def _make_close_chip(self, a: ContextAttachment) -> QWidget:
+        """User attachment: label + a real ✕ button (no close-button API in PySide
+        6.12, so the chip is composed). Clicking ✕ removes it for good -
+        unlike a provider chip, which only toggles off for this send."""
+        chip = QWidget(self.chips_bar)
+        lay = QHBoxLayout(chip)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        label = QLabel("📎 " + a.name, chip)
+        label.setToolTip(f"прикреплённый пользователем файл: {a.path}")
+        close = QToolButton(chip)
+        close.setText("✕")  # ✕ (ruff flags the multiplication sign as ambiguous)
+        close.setAccessibleName("detach-file")
+        close.setToolTip("убрать файл из аттача")
+        _ = close.clicked.connect(lambda _c, p=a.path: self.remove_attached_file(p or ""))
+        lay.addWidget(label)
+        lay.addWidget(close)
+        return chip
 
     def _on_chip_toggled(self, key: tuple[str, str], on: bool) -> None:
         if on:
             self._chips_off.discard(key)
         else:
             self._chips_off.add(key)
+
+    # -- user file attachments (C23) ------------------------------------------------
+    MAX_USER_ATTACHMENTS = 12  # hard UI guard: 12+ file chips are unusable anyway
+
+    def attached_files(self) -> list[str]:
+        """The current attachment draft (ordered absolute paths)."""
+        return list(self._user_files)
+
+    def attach_files(self, paths: Iterable[str]) -> None:
+        """Attach local files (picker/drop/host API). Idempotent: re-attaching
+        the same path does not duplicate the chip; directories are skipped."""
+        added = False
+        for raw in paths:
+            path = os.path.abspath(os.path.expanduser(str(raw)))
+            if not os.path.isfile(path) or path in self._user_files_set:
+                continue
+            if len(self._user_files) >= self.MAX_USER_ATTACHMENTS:
+                self._show_error(f"не больше {self.MAX_USER_ATTACHMENTS} файлов на одно сообщение")
+                break
+            self._user_files.append(path)
+            self._user_files_set.add(path)
+            added = True
+        if added:
+            self._refresh_chips()
+            self.attachmentsChanged.emit()
+
+    def remove_attached_file(self, path: str) -> None:
+        path = os.path.abspath(os.path.expanduser(path))
+        if path in self._user_files_set:
+            self._user_files.remove(path)
+            self._user_files_set.discard(path)
+            self._refresh_chips()
+            self.attachmentsChanged.emit()
+
+    def clear_attached_files(self) -> None:
+        if self._user_files:
+            self._user_files.clear()
+            self._user_files_set.clear()
+            self._refresh_chips()
+            self.attachmentsChanged.emit()
+
+    def _pending_user_attachments(self) -> list[ContextAttachment]:
+        return [file_attachment(p) for p in self._user_files]
+
+    def _pick_attachments(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Прикрепить файлы", self._attach_last_dir)
+        if paths:
+            self._attach_last_dir = os.path.dirname(paths[0])
+            self.attach_files(paths)
 
     # -- actions ------------------------------------------------------------------
     def send_prompt(
@@ -1068,6 +1227,12 @@ class OpenCodeChatWidget(QWidget):
         self.promptFinished.emit(message_id, error)
         if error:
             self._show_error(f"send failed: {error}")
+            # a failed send keeps the attachment draft: retrying must not
+            # silently drop the files the user picked
+        else:
+            # C23 auto-clear: the server accepted the message with its files -
+            # the draft is consumed, the next send starts clean
+            self.clear_attached_files()
 
     def abort(self) -> None:
         if self._sid is None:

@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 from fakes import FakeClient, ev, long_history
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDropEvent, QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -258,7 +258,23 @@ class _CtxProvider:
 
 
 def _chips(widget: OpenCodeChatWidget) -> list[QToolButton]:
-    return widget.chips_bar.findChildren(QToolButton)
+    """Provider chips only: checkable toggle buttons in the strip (the 📎
+    picker, the ✕ on user chips and "очистить" are not checkable)."""
+    return [c for c in widget.chips_bar.findChildren(QToolButton) if c.isCheckable()]
+
+
+def _attach_btn(widget: OpenCodeChatWidget) -> QToolButton:
+    btn = widget.chips_bar.findChild(QToolButton, "attach-button")
+    assert btn is not None
+    return btn
+
+
+def _close_btns(widget: OpenCodeChatWidget) -> list[QToolButton]:
+    return [b for b in widget.chips_bar.findChildren(QToolButton) if b.text() == "✕"]
+
+
+def _clear_btn(widget: OpenCodeChatWidget) -> QToolButton | None:
+    return widget.chips_bar.findChild(QToolButton, "clear-attachments-button")
 
 
 def _cleanup(wrig: WRig, qapp: QApplication) -> None:
@@ -1045,3 +1061,168 @@ def test_form_reply_transport_error_keeps_bar(wrig: WRig) -> None:
     wrig.wait(50)
     assert bar.isVisible()
     assert any("form reply failed" in e for e in errors)
+
+
+# ------------------------------------------------ user file attachments (C23)
+def test_attach_multiple_files_dedups_and_sends(tmp_path: Path, wrig: WRig) -> None:
+    a, b = tmp_path / "one.py", tmp_path / "two.py"
+    _ = a.write_text("A\n", encoding="utf-8")
+    _ = b.write_text("B\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.attach_files([str(a), str(b), str(a)])  # dedup on repeats
+    assert wrig.widget.attached_files() == [str(a), str(b)]
+    wrig.widget._refresh_chips()
+    assert wrig.widget.chips_bar.isVisible()
+    assert len(_close_btns(wrig.widget)) == 2
+    assert wrig.widget.attach_btn.isVisible()
+    sig: list[int] = []
+    _ = wrig.widget.attachmentsChanged.connect(lambda: sig.append(1))
+    wrig.widget.attach_files([str(b)])
+    assert sig == [], "a pure duplicate attach is a no-op, not a change"
+    wrig.widget.input.setPlainText("use them")
+    wrig.widget.send()
+    assert wrig.wait_until(lambda: bool(wrig.client.prompts))
+    files = wrig.client.prompts[-1][2]["files"]
+    assert [f["uri"] for f in files] == [f"file://{a}", f"file://{b}"]
+    assert [f["name"] for f in files] == ["one.py", "two.py"]
+
+
+def test_attachment_auto_clears_after_send(tmp_path: Path, wrig: WRig) -> None:
+    a = tmp_path / "f.py"
+    _ = a.write_text("x\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.attach_files([str(a)])
+    wrig.widget.input.setPlainText("hi")
+    wrig.widget.send()
+    assert wrig.wait_until(lambda: wrig.widget.attached_files() == [])
+    wrig.widget._refresh_chips()
+    assert not wrig.widget.chips_bar.isVisible()
+    # and the NEXT send carries no files at all
+    wrig.widget.input.setPlainText("again")
+    wrig.widget.send()
+    assert wrig.wait_until(lambda: len(wrig.client.prompts) == 2)
+    assert "files" not in wrig.client.prompts[-1][2]
+
+
+def test_failed_send_keeps_the_attachment_draft(tmp_path: Path, wrig: WRig) -> None:
+    a = tmp_path / "f.py"
+    _ = a.write_text("x\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.attach_files([str(a)])
+    wrig.client.fail_prompt = True
+    finished: list[tuple[str, str]] = []
+    _ = wrig.widget.promptFinished.connect(lambda mid, err: finished.append((mid, err)))
+    wrig.widget.input.setPlainText("boom")
+    wrig.widget.send()
+    assert wrig.wait_until(lambda: bool(finished) and finished[0][1]), "error outcome must arrive"
+    assert "send failed" in wrig.widget.status_label.text()
+    assert wrig.widget.attached_files() == [str(a)], "retry must keep the draft"
+
+
+def test_remove_chip_closes_draft_when_last(tmp_path: Path, wrig: WRig) -> None:
+    a, b = tmp_path / "a.py", tmp_path / "b.py"
+    for f in (a, b):
+        _ = f.write_text("x\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.attach_files([str(a), str(b)])
+    wrig.widget._refresh_chips()
+    closes = _close_btns(wrig.widget)
+    assert len(closes) == 2
+    closes[0].click()  # removes the first path
+    assert wrig.widget.attached_files() == [str(b)]
+    wrig.widget._refresh_chips()
+    assert len(_close_btns(wrig.widget)) == 1
+    _close_btns(wrig.widget)[0].click()
+    assert wrig.widget.attached_files() == []
+    wrig.widget._refresh_chips()
+    assert not wrig.widget.chips_bar.isVisible()
+
+
+def test_attach_picker_button_is_exposed(tmp_path: Path, wrig: WRig) -> None:
+    """The 📎 button lives in the strip with an accessible name and a tooltip
+    (the drag path itself is covered by test_drop_files_on_input_attaches)."""
+    wrig.open()
+    a = tmp_path / "keep.py"
+    _ = a.write_text("x\n", encoding="utf-8")
+    wrig.widget.attach_files([str(a)])
+    btn = _attach_btn(wrig.widget)
+    assert btn.accessibleName() == "attach-files"
+    assert btn.toolTip(), "the picker needs a tooltip"
+
+
+def test_clear_button_drops_the_whole_draft(tmp_path: Path, wrig: WRig) -> None:
+    a = tmp_path / "a.py"
+    _ = a.write_text("x\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.attach_files([str(a)])
+    wrig.widget._refresh_chips()
+    clear = _clear_btn(wrig.widget)
+    assert clear is not None and clear.isVisible()
+    clear.click()
+    assert wrig.widget.attached_files() == []
+    wrig.widget._refresh_chips()
+    assert not wrig.widget.chips_bar.isVisible()
+
+
+def test_user_attachment_supersedes_provider_chip(tmp_path: Path, wrig: WRig) -> None:
+    f = tmp_path / "both.py"
+    _ = f.write_text("line1\nline2\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.set_context_provider(_CtxProvider(str(f), 0, 0))  # current_file only
+    assert wrig.wait_until(lambda: wrig.widget.chips_bar.isVisible())
+    assert len(_chips(wrig.widget)) == 1  # provider's file chip
+    wrig.widget.attach_files([str(f)])
+    wrig.widget._refresh_chips()
+    assert len(_close_btns(wrig.widget)) == 1, "one chip, removable"
+    assert len(_chips(wrig.widget)) == 0, "provider chip for the same path is gone"
+    pending = wrig.widget.pending_attachments()
+    assert len(pending) == 1 and pending[0].path == str(f)
+
+
+def test_attach_directory_and_missing_paths_ignored(tmp_path: Path, wrig: WRig) -> None:
+    d = tmp_path / "adir"
+    _ = d.mkdir()
+    wrig.open()
+    wrig.widget.attach_files([str(d), str(tmp_path / "nope.py")])
+    assert wrig.widget.attached_files() == []
+    assert not wrig.widget.chips_bar.isVisible()
+
+
+def test_drop_files_on_input_attaches(tmp_path: Path, wrig: WRig) -> None:
+    a = tmp_path / "drop.py"
+    _ = a.write_text("x\n", encoding="utf-8")
+    wrig.open()
+    md = QMimeData()
+    md.setUrls([QUrl.fromLocalFile(str(a))])
+    ev_ = QDropEvent(
+        QPointF(10, 10),
+        Qt.DropAction.CopyAction,
+        md,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    wrig.widget.input.dropEvent(ev_)
+    assert ev_.isAccepted()
+    assert wrig.widget.attached_files() == [str(a)]
+
+
+def test_real_drag_enter_on_input_is_accepted(tmp_path: Path, wrig: WRig) -> None:
+    """The drop pipeline must survive Qt's real event routing (a directly
+    constructed dropEvent bypasses the dragEnter gating that gates the
+    cursor feedback)."""
+    from PySide6.QtGui import QDragEnterEvent
+
+    wrig.open()
+    md = QMimeData()
+    md.setUrls([QUrl.fromLocalFile(str(tmp_path))])
+    ev_ = QDragEnterEvent(
+        QPointF(10, 10),
+        Qt.DropAction.CopyAction,
+        md,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    # Qt delivers drags to the scroll area's viewport (the outer widget alone
+    # never sees them - this is what a real X11 drag does too)
+    QApplication.sendEvent(wrig.widget.input.viewport(), ev_)
+    assert ev_.isAccepted(), "acceptDrops + hasUrls: the input must accept file drags"

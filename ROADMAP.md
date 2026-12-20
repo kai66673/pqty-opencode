@@ -272,7 +272,18 @@
     реконнекта и явный индикатор backoff-повторов.
 24. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
     `logging` с уровнями; OPENCODE_QT_DEBUG как настройка формата.
-25. **Наглядность compaction-блока (хотелка):** у compaction-сообщения в API
+25. **Пользовательские аттачи файлов — сделано (C23):** к чип-полосе
+    добавлен черновик файлов самого пользователя: кнопка 📎 (QFileDialog
+    multi-select, запоминает папку), drag&drop на поле ввода, хост-API
+    (`attach_files`/`attached_files`/`remove_attached_file`/
+    `clear_attached_files` + `attachmentsChanged`). Несколько файлов (лимит
+    12), удаление чипа крестиком ✕ (составной чип: в PySide 6.12 нет
+    `setCloseButton`), «очистить» — все; авторазочистка после принятия
+    сервером (`_on_prompt_sent` без ошибки), при ошибке черновик живёт.
+    Юзер-аттач замещает провайдерский чип того же пути. Живая проверка
+    предположения и E2E: `file://` вне session-directory инжектируется
+    (агент цитирует маркеры без инструментов). stage5 §10.16.
+26. **Наглядность compaction-блока (хотелка):** у compaction-сообщения в API
     есть `reason` («auto» — переполнение контекста, в т.ч. перед первым шагом
     хода; ручной `/compact`), `summary`, `tokens`, `metadata.keepID`, пустой
     `text`. Показать «Compaction (auto)» в заголовке NOTICE/карточки, при
@@ -281,9 +292,9 @@
 
 ## E. Дистрибуция и upstream
 
-26. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
+27. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
     «Установка и запуск» в README (`opencode-chat`, флаги).
-27. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
+28. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
     = конец совпадения (документация обещает «cursor holding the range»);
     `QTextLine.cursorToX` принимает позиции в масштабе layout, а не строки;
     `QFontMetrics.elidedText` схлопывает текст и при `width == advance`
