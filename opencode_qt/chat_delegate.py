@@ -477,6 +477,10 @@ class _Layout:
 class RecursiveCardDelegate(QStyledItemDelegate):
     #: a file path under the cursor was clicked: (absolute path, 1-based line or 0)
     fileRequested: Signal = Signal(str, int)
+    #: C10b self-heal: paint rebuilt the layout for the current width and the
+    #: view's row slot disagrees with it (stale geometry left by a resize that
+    #: only re-flowed the visible rows). Payload: row index to touch.
+    layoutStale: Signal = Signal(int)
 
     def __init__(
         self,
@@ -489,6 +493,15 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         self._base_dir: str | None = None
         # (card id, revision, layout width, dark palette flag)
         self._cache: OrderedDict[tuple[str, int, int, bool], _Layout] = OrderedDict()
+        # C10b: card id -> (measured width, measured total height incl. +1).
+        # One entry per card (the latest build wins); lets sizeHint answer
+        # resize re-fetches for off-screen rows with a content-scaled estimate
+        # instead of a full rebuild. LRU-capped like the layout cache.
+        self._height_memory: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        # smallest measured card total seen by this delegate: the fixed
+        # overhead estimate used by _estimated_height (a card at this height
+        # has no wrapping content left to scale)
+        self._floor_seen: int | None = None
         self._budget: int = CACHE_LIMIT
         self._base: QFont | None = None
         self._mono: QFont | None = None
@@ -501,6 +514,56 @@ class RecursiveCardDelegate(QStyledItemDelegate):
     def clear_cache(self) -> None:
         """Drop all layouts (call before re-flowing after a width change)."""
         self._cache.clear()
+        # measurements belong to the same width/palette world as the layouts
+        self._height_memory.clear()
+        self._floor_seen = None
+
+    def _authoritative_measure(self, option: QStyleOptionViewItem) -> bool:
+        """Is the width just measured the real on-screen width?
+
+        During cold load QListView hands out options with a zero-width rect
+        before the list has been laid out: _effective_width then falls back to
+        120 and the build is a tall, narrow fiction. Such measurements must
+        NOT enter the height memory (they would poison every later resize
+        estimate); they may still live in the layout cache, where the correct
+        re-fetch replaces them like before C10b.
+        """
+        if option.rect.width() > 0:
+            return True
+        view = self.parent()
+        return isinstance(view, QListView) and view.viewport().width() > 0
+
+    def _record_height(self, card_id: str, width: int, total: int) -> None:
+        """Remember a freshly measured layout for the sizeHint estimator."""
+        self._height_memory[card_id] = (width, total)
+        self._height_memory.move_to_end(card_id)
+        while len(self._height_memory) > self._budget:
+            _ = self._height_memory.popitem(last=False)
+        if self._floor_seen is None or total < self._floor_seen:
+            self._floor_seen = total
+
+    def _estimated_height(self, card_id: str, width: int) -> int | None:
+        """C10b estimator: a card's FIXED overhead (the floor: the smallest
+        measured card - paddings + header + one line) stays constant, the
+        WRAPPING content scales by W1/W2. Probe on the 656-card record
+        session (760->700): total height error +0.2% (identity: -7.5%,
+        naive linear: -15%) - close enough for the scrollbar to sit right
+        while rows self-heal to exact geometry as they get painted.
+
+        Returns None when memory can't answer honestly: no measurement, or
+        measured at THIS width (a cache miss there means LRU eviction -
+        rebuild the truth instead of re-estimating a width we know).
+        """
+        mem = self._height_memory.get(card_id)
+        floor = self._floor_seen
+        if mem is None or floor is None:
+            return None
+        old_w, total = mem
+        if old_w == width:
+            return None
+        if total <= floor:
+            return total
+        return max(floor, floor + round((total - floor) * old_w / width))
 
     def set_layout_budget(self, n_rows: int) -> None:
         """Size the layout cache to the row count (C10).
@@ -521,6 +584,8 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         self._budget = max(CACHE_LIMIT, min(CACHE_BUDGET_CAP, max(1, n_rows) * CACHE_BUDGET_FACTOR))
         while len(self._cache) > self._budget:
             _ = self._cache.popitem(last=False)
+        while len(self._height_memory) > self._budget:
+            _ = self._height_memory.popitem(last=False)
 
     # -- cache introspection (view budget wiring, bench, tests) ----------------
     def cache_size(self) -> int:
@@ -549,6 +614,27 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index: QModelIndex | QPersistentModelIndex,
     ) -> QSize:
+        card = index.data(CardRole)
+        if not isinstance(card, MessageCard):
+            return QSize(0, 0)
+        width = self._effective_width(option)
+        dark = self._is_dark(option)
+        rev = int(index.data(RevisionRole) or 0)
+        key = (card.id, rev, width, dark)
+        lay = self._cache.get(key)
+        if lay is not None:
+            self._cache.move_to_end(key)
+            return QSize(max(64, option.rect.width()), lay.height + 1)
+        # C10b: a resize makes QListView re-ask sizeHint for EVERY row
+        # (Adjust + scheduleDelayedItemsLayout re-flow the whole list). The
+        # visible rows are worth building; for the off-screen hundreds the
+        # cached geometry only needs to be CLOSE - whatever is later painted
+        # rebuilds exactly and self-heals its slot via layoutStale. Estimating
+        # from height memory is what took the resize storm from 656 rebuilds
+        # (1.6 s build CPU) down to visible rows only (bench line 4).
+        est = self._estimated_height(card.id, width)
+        if est is not None:
+            return QSize(max(64, option.rect.width()), est)
         lay = self.layout_for(index, option)
         if lay is None:
             return QSize(0, 0)
@@ -568,15 +654,23 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         growing with content) and a third variant answered click hit-tests.
         So: cap everything at the paint convention.
         """
-        width = option.rect.width()
+        return self._canonical_size(option)[0]
+
+    def _canonical_size(self, option: QStyleOptionViewItem) -> tuple[int, bool]:
+        """(layout width, live-viewport?) - one rule shared by cache keys,
+        measurements and estimates so they cannot drift. The boolean tells
+        whether a real viewport backed the number (cold-load probes with
+        zero-width rects and un-shown widgets do not).
+        """
         view = self.parent()
-        if isinstance(view, QListView):
+        width = option.rect.width()
+        live = isinstance(view, QListView) and view.viewport().width() > 0
+        if live and isinstance(view, QListView):
             vp = view.viewport().width()
-            if vp > 0:
-                cap = max(120, vp - 2 * view.spacing())
-                if width <= 0 or width > cap:
-                    return cap
-        return max(120, width)
+            cap = max(120, vp - 2 * view.spacing())
+            if width <= 0 or width > cap:
+                width = cap
+        return max(120, width), live
 
     def layout_for(
         self,
@@ -596,14 +690,19 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             # a revision bump or fold toggle re-keys the card: the layout for
             # its previous revision is unreachable now - reclaim it at once
             # (keeps long streaming turns from flooding the budget with dead
-            # per-token revisions). Targeted del: rebuilding the whole
-            # OrderedDict per build would cost the full cache per token.
-            doomed = [k for k in self._cache if k[0] == card.id and k[1] != rev]
+            # per-token revisions). Since C10b the same applies to the
+            # PREVIOUS width: a resize only re-flows rows on demand, so the
+            # stale-width entry of a card being rebuilt is dead too.
+            # Targeted del: rebuilding the whole OrderedDict per build would
+            # cost the full cache per token.
+            doomed = [k for k in self._cache if k[0] == card.id and (k[1] != rev or k[2] != width)]
             for k in doomed:
                 del self._cache[k]
             self._cache[key] = lay
             while len(self._cache) > self._budget:
                 _ = self._cache.popitem(last=False)
+            if self._authoritative_measure(option):
+                self._record_height(card.id, width, lay.height + 1)
         else:
             self._cache.move_to_end(key)
         return lay
@@ -963,6 +1062,16 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         lay = self.layout_for(index, option)
         if lay is None:
             return
+        # C10b self-heal: relayout_now() re-flows only the visible rows, so
+        # an off-screen row scrolled into view is painted into a stale row
+        # slot (previous-width height). The layout we just built is exact for
+        # the current width - if the slot disagrees, ask the view to touch
+        # this row (the view debounces: NEVER call the model from here, this
+        # runs inside QListView's paint event).
+        if option.rect.height() > 0 and option.rect.height() != lay.height + 1:
+            row = index.row()
+            if row >= 0:
+                self.layoutStale.emit(row)
         painter.save()
         # never bleed past the row slot: if the view's cached row geometry
         # ever lags behind the delegate layout, hidden beats overlapping

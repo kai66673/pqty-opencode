@@ -36,6 +36,9 @@ from .chat_delegate import RecursiveCardDelegate
 from .chat_model import iter_blocks
 
 RELAYOUT_DEBOUNCE_MS = 120
+#: C10b: how long stale row slots wait for a batched touch after paint
+#: flagged them (one model signal per scroll burst, not per row)
+STALE_TOUCH_DEBOUNCE_MS = 80
 STICKY_SLACK_PX = 40
 
 
@@ -77,6 +80,17 @@ class ChatListView(QListView):
         self._relayout_timer.setSingleShot(True)
         self._relayout_timer.setInterval(RELAYOUT_DEBOUNCE_MS)
         _ = self._relayout_timer.timeout.connect(self.relayout_now)
+
+        # C10b self-heal inbox: rows whose paint (via delegate.layoutStale)
+        # showed the view's row slot lagging the fresh layout. Paint events
+        # must not call into the model (re-entrancy), so rows accumulate here
+        # and one debounced touch re-flows the whole batch at once.
+        self._stale_rows: set[int] = set()
+        self._stale_timer: QTimer = QTimer(self)
+        self._stale_timer.setSingleShot(True)
+        self._stale_timer.setInterval(STALE_TOUCH_DEBOUNCE_MS)
+        _ = self._stale_timer.timeout.connect(self._flush_stale_rows)
+        _ = self._delegate.layoutStale.connect(self._on_layout_stale)
 
         # --- sticky scroll: stay pinned at the bottom while new cards land,
         # otherwise offer a floating "jump down" button with a counter
@@ -436,11 +450,59 @@ class ChatListView(QListView):
                 )
 
     def relayout_now(self) -> None:
-        """Recompute cached layouts/heights for the current width."""
+        """Re-flow the visible rows for the current width - off-screen rows
+        re-flow on demand (C10b, the rest of C10).
+
+        The old body was ``clear_cache() + touch_all()``: with
+        QListView.ResizeMode.Adjust that makes the view re-query sizeHint for
+        EVERY row - on the record session (656 cards) a resize rebuilt all
+        656 layouts: ~1.6 s of build CPU, ~2.4 s of frozen wall time
+        (tools/bench_cards.py "relayout_now" line). Since layouts are keyed
+        by (card, revision, width, palette), the new width is simply a new
+        key: no cache clear needed. QListView still re-asks sizeHint for the
+        whole list on the re-flow, but off-screen rows are answered in O(1)
+        from the delegate's height memory (content-scaled estimate, see
+        _estimated_height) instead of a rebuild; relayout_now itself only
+        touches the rows intersecting the viewport (those must look right
+        immediately). Rows scrolled into view self-heal via
+        delegate.layoutStale -> _flush_stale_rows: ~2 ms per row spread at
+        user scroll speed instead of 2.4 s in one gulp. The scrollbar total
+        is estimate-based for untouched rows and converges to exact as they
+        are looked at (probe: +0.2% total error on a 760->700 resize).
+        """
         self._relayout_timer.stop()
-        self._delegate.clear_cache()
-        self._controller.model.touch_all()
+        self._stale_rows.clear()  # paint re-flags anything still mismatched
+        vr = self.viewport().rect()
+        first = self.indexAt(vr.topLeft()).row()
+        last = self.indexAt(vr.bottomRight()).row()
+        # if the view can't say what is visible (a re-layout pass is already
+        # running under us), do NOT fall back to the whole list - that fallback
+        # was itself a storm (it pre-built all 40 debug rows). QListView is
+        # re-fetching sizes by itself right now; paint will re-flag whatever
+        # still looks wrong via layoutStale.
+        if first >= 0 and last >= 0 and first <= last:
+            # pre-build the visible rows: QListView's re-fetch (below) then
+            # hits the exact layout for everything on screen - the estimator
+            # only ever answers for rows nobody is looking at
+            model = self.model()
+            for r in range(first, last + 1):
+                idx = model.index(r, 0)
+                _ = self._delegate.layout_for(idx, self.item_option(idx))
+            self._controller.model.touch_rows(range(first, last + 1))
         _ = self.scheduleDelayedItemsLayout()
+
+    def _on_layout_stale(self, row: int) -> None:
+        """Paint says this row's slot disagrees with the fresh layout."""
+        if 0 <= row < self.model().rowCount():
+            self._stale_rows.add(row)
+            self._stale_timer.start()
+
+    def _flush_stale_rows(self) -> None:
+        """One debounced dataChanged for every row paint caught stale."""
+        rows = sorted(self._stale_rows)
+        self._stale_rows.clear()
+        if rows:
+            self._controller.model.touch_rows(rows)
 
     def set_base_dir(self, base_dir: str | None) -> None:
         """Session directory for resolving relative paths in card text."""

@@ -132,7 +132,29 @@ print(
     f"({up_rebuilds * 100 // max(1, n_rows)}% of the up-sweep was refetched, not kept)"
 )
 
-# ---- 4. relayout_now storm -----------------------------------------------------
+# ---- 4. real resize storm (C10b) -----------------------------------------------
+# shrink the window 760 -> 700 and let the debounced relayout run: QListView
+# re-asks sizeHint for ALL rows (its Adjust re-flow), the delegate must answer
+# from height memory for the off-screen hundreds and build only the visible.
+# (760 -> 2.38 s / 656 rebuilds before C10; the estimator is what changed that.)
+builds["n"] = builds["ms"] = 0
+t0 = time.perf_counter()
+top.setFixedWidth(700)
+for _ in range(30):
+    app.processEvents()
+    QTest.qWait(20)  # covers the 120 ms debounce + re-flows
+resize_s = time.perf_counter() - t0
+print(
+    f"resize 760->700: rebuilds={builds['n']} build_cpu={builds['ms']:.0f}ms "
+    f"wall={resize_s * 1000:.0f}ms (wall floors at the 600 ms event pump)"
+)
+top.setFixedWidth(760)
+for _ in range(20):
+    app.processEvents()
+    QTest.qWait(20)
+builds["n"] = builds["ms"] = 0
+
+# ---- 4b. relayout_now steady-state pass ----------------------------------------
 for r in range(n_rows):  # back to a full steady cache before the storm
     d.layout_for(m.index(r), option)
 builds["n"] = builds["ms"] = 0
@@ -143,7 +165,7 @@ for _ in range(30):
     QTest.qWait(20)
 storm_s = time.perf_counter() - t0
 print(
-    f"relayout_now: rebuilds={builds['n']} build_cpu={builds['ms']:.0f}ms "
+    f"relayout_now steady cache: rebuilds={builds['n']} build_cpu={builds['ms']:.0f}ms "
     f"wall={storm_s * 1000:.0f}ms"
 )
 

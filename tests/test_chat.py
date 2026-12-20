@@ -2151,3 +2151,88 @@ def test_md_html_memo_stays_bounded() -> None:
         _ = markdown_to_qthtml(f"bounded-{i}", False)
     assert len(memo) <= _MD_HTML_LIMIT
     assert len(memo) >= n0  # sanity: work actually happened
+
+
+# ------------------------------------------------ C10b: lazy relayout (resize storm)
+
+MANY_HISTORY: list[dict[str, Any]] = [
+    {
+        "id": f"msg_m{i:03d}",
+        "type": "user",
+        "text": f"message number {i:03d} of the storm session",
+        "time": {"created": 1000 + i},
+    }
+    for i in range(40)
+]
+
+
+def _spy_builds(delegate: Any) -> list[int]:
+    """Count delegate layout builds; records the width of every rebuild."""
+    calls: list[int] = []
+    orig = delegate._build_layout
+
+    def spy(card: Any, option: Any, width: int) -> Any:
+        calls.append(width)
+        return orig(card, option, width)
+
+    delegate._build_layout = spy  # type: ignore[method-assign]
+    return calls
+
+
+def test_resize_does_not_rebuild_offscreen_rows(qapp: QApplication) -> None:
+    """The C10b storm guard: a width change must re-flow the VISIBLE rows
+    only. The old clear_cache+touch_all made QListView.Adjust re-query every
+    row (656 rebuilds / 2.4 s on the record session, bench line 4) - the
+    whole list must not go through _build_layout in one resize."""
+    rig = Rig(qapp, history=MANY_HISTORY)
+    n = rig.model.rowCount()
+    assert n >= 40
+    delegate = rig.view.delegate
+    calls = _spy_builds(delegate)
+    rig.view.setGeometry(0, 0, 400, 260)  # far narrower AND shorter
+    rig.app.processEvents()
+    QTest.qWait(300)  # 120 ms relayout debounce + margin
+    assert calls, "visible rows must be re-flowed to the new width"
+    # viewport ~260 px tall, cards >= ~70 px: a handful visible, not ~40
+    assert len(calls) <= 16, f"resize rebuilt {len(calls)} rows, viewport shows ~4"
+    assert len(calls) < n, "the full-list relayout storm is back"
+    # a deep off-screen row must be answerable WITHOUT a build: height memory
+    # + estimator, and no new-width layout entry for that card in the cache
+    # (row 0: the rig is pinned at the bottom, so the top row is definitely
+    # off-screen after the resize)
+    far = rig.model.index(0)
+    card = far.data(CardRole)
+    canon = rig.view.delegate._effective_width(rig.view.item_option(far))
+    assert rig.view.delegate._estimated_height(card.id, canon) is not None
+    assert all(not (k[0] == card.id and k[2] == canon) for k in rig.view.delegate._cache), (
+        "off-screen row was rebuilt during resize"
+    )
+
+
+def test_offscreen_rows_self_heal_when_scrolled_into_view(qapp: QApplication) -> None:
+    """Lazy means DEFERRED, not wrong: rows painted into stale pre-resize
+    slots must self-heal (delegate.layoutStale -> debounced touch) so the
+    view's geometry and the delegate's layout agree once a row is looked at.
+    Deep-scrolling a resized list must not leave mismatched row slots."""
+    rig = Rig(qapp, history=MANY_HISTORY)
+    n = rig.model.rowCount()
+    rig.view.setGeometry(0, 0, 400, 260)
+    rig.app.processEvents()
+    QTest.qWait(300)  # resize settles: only the visible rows re-flowed
+    bar = rig.view.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum())  # jump to the end: rows with old slots scroll in
+    rig.app.processEvents()
+    QTest.qWait(300)  # stale flag + 80 ms debounce + re-layout
+    delegate = rig.view.delegate
+    for row in (n - 1, n - 2, n - 3):
+        idx = rig.model.index(row)
+        lay = delegate.layout_for(idx, rig.view.item_option(idx))
+        assert lay is not None
+        assert rig.view.visualRect(idx).height() == lay.height + 1, f"row {row} still stale"
+    # the self-heal rebuilt at the canonical width AND reclaimed that card's
+    # old-width entry (targeted prune, not a cache clear)
+    canonical = delegate._effective_width(rig.view.item_option(rig.model.index(n - 1)))
+    card = rig.model.index(n - 1).data(CardRole)
+    widths = {k[2] for k in delegate._cache if k[0] == card.id}
+    assert widths == {canonical}, "stale-width entries must be reclaimed on rebuild"
