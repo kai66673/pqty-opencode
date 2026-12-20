@@ -35,6 +35,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
+    QTabBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -253,6 +255,14 @@ class FormsBar(QWidget):
     visibility, and Submit stays disabled until each field resolves to a
     usable value (option-chosen strings included - a placeholder combo
     selection is not an answer).
+
+    Layout mirrors the TUI's ``form.tsx``: a ``single()`` form (exactly one
+    boolean or string-with-options field - the ordinary one-question case)
+    renders flat; anything with more fields becomes ONE TAB PER QUESTION plus
+    a final answer tab (``tabs = fields + 1``) carrying the live review and
+    the submit button. ``when``-inactive fields hide their tab and leave the
+    answer record - they are not questions anymore (the TUI filters
+    ``fields()`` the same way).
     """
 
     _PLACEHOLDER = "\u0000choose\u0000"  # unselectable sentinel item data
@@ -301,39 +311,96 @@ class FormsBar(QWidget):
         font.setBold(True)
         cap.setFont(font)
         head.addWidget(cap, 1)
-        head.addWidget(submit)
-        outer.addLayout(head)
 
-        fields: list[tuple[dict[str, Any], tuple[QWidget, Any]]] = []
+        rows: list[tuple[dict[str, Any], QWidget, Any]] = []
         for raw in form.get("fields") or []:
             if not isinstance(raw, dict):
                 continue
-            built = self._make_field(panel, raw)
-            if built is None:
+            made = self._make_field(panel, raw)
+            if made is None:
                 continue
-            widget, extract = built
-            outer.addWidget(widget)
-            fields.append((raw, (widget, extract)))
+            row, extract = made
+            rows.append((raw, row, extract))
+
+        single = len(rows) == 1 and self._is_single_field(rows[0][0])
+        tab_bar: QTabBar | None = None
+        review: QLabel | None = None
+        confirm_index = -1
+        if single:
+            head.addWidget(submit)
+            outer.addLayout(head)
+            outer.addWidget(rows[0][1])
+        else:
+            # TUI shape: one tab per field + a final review/answer tab that
+            # carries the submit button (form.tsx: tabs = fields + 1)
+            outer.addLayout(head)
+            tabs_w = QTabBar(panel)
+            tabs_w.setExpanding(False)
+            stack_w = QStackedWidget(panel)
+            for _raw, row, _extract in rows:
+                _ = tabs_w.addTab(self._field_label(_raw))
+                _ = stack_w.addWidget(row)
+            confirm_index = tabs_w.count()
+            review_w = QLabel(panel)
+            review_w.setObjectName("form_review")
+            review_w.setWordWrap(True)
+            review_page = QWidget(panel)
+            rlay = QVBoxLayout(review_page)
+            rlay.setContentsMargins(0, 4, 0, 0)
+            rlay.setSpacing(4)
+            rlay.addWidget(review_w)
+            rlay.addWidget(submit)
+            _ = tabs_w.addTab("Ответить")
+            _ = stack_w.addWidget(review_page)
+            tab_bar, review = tabs_w, review_w
+
+            def on_tab(index: int) -> None:
+                stack_w.setCurrentIndex(index)
+                refresh()
+
+            _ = tabs_w.currentChanged.connect(on_tab)
+            outer.addWidget(tabs_w)
+            outer.addWidget(stack_w)
 
         def values() -> dict[str, Any]:
-            out: dict[str, Any] = {}
-            for raw, (_w, extract) in fields:
+            current: dict[str, Any] = {}
+            for raw, _row, extract in rows:
                 if extract is not None and isinstance(raw.get("key"), str):
-                    out[str(raw["key"])] = extract()
-            return out
+                    current[str(raw["key"])] = extract()
+            # when-inactive fields answer nothing (TUI drops them too)
+            return {
+                key: value
+                for key, value in current.items()
+                if any(
+                    str(raw.get("key")) == key and self._when_ok(raw, current)
+                    for raw, _row, _e in rows
+                )
+            }
 
         def refresh() -> None:
             current = values()
-            for raw, (widget, _extract) in fields:
-                _ = widget.setVisible(self._when_ok(raw, current))
-            submit.setEnabled(
-                all(
-                    self._field_answered(raw, current.get(str(raw.get("key")))) for raw, _ in fields
-                )
+            active = [raw for raw, _row, _e in rows if self._when_ok(raw, current)]
+            answered = sum(
+                1 for raw in active if self._field_answered(raw, current.get(str(raw.get("key"))))
             )
+            submit.setEnabled(bool(active) and answered == len(active))
+            if single and rows:
+                _ = rows[0][1].setVisible(self._when_ok(rows[0][0], current))
+            if tab_bar is not None:
+                for i, (raw, _row, _e) in enumerate(rows):
+                    _ = tab_bar.setTabVisible(i, self._when_ok(raw, current))
+                idx = tab_bar.currentIndex()
+                if 0 <= idx < len(rows) and not self._when_ok(rows[idx][0], current):
+                    _ = tab_bar.setCurrentIndex(confirm_index)  # tab went inactive under the user
+                if confirm_index >= 0:
+                    label = f"Ответить ({answered}/{len(active)})" if active else "Ответить"
+                    if tab_bar.tabText(confirm_index) != label:
+                        _ = tab_bar.setTabText(confirm_index, label)
+            if review is not None:
+                review.setText(self._review_text(active, current))
 
-        for _raw, (widget, _extract) in fields:
-            _ = self._connect_any_change(widget, refresh)
+        for _raw, row, _extract in rows:
+            _ = self._connect_any_change(row, refresh)
         refresh()  # initial: when-conditions + default-driven validity
 
         def send(_checked: bool = False) -> None:
@@ -478,6 +545,35 @@ class FormsBar(QWidget):
         label = " ".join(str(opt.get("label") or opt.get("value") or "").split())
         desc = " ".join(str(opt.get("description") or "").split())
         return f"{label}  —  {desc}" if desc else label
+
+    @staticmethod
+    def _is_single_field(fld: dict[str, Any]) -> bool:
+        # verbatim TUI single() rule: one boolean or one string-with-options
+        # renders without tabs (the ordinary one-question case)
+        ftype = str(fld.get("type") or "")
+        return ftype == "boolean" or (ftype == "string" and fld.get("options") is not None)
+
+    @staticmethod
+    def _field_label(fld: dict[str, Any]) -> str:
+        # tab labels mirror TUI formLabel truncation (24 columns)
+        label = " ".join(
+            str(fld.get("title") or fld.get("description") or fld.get("key") or "").split()
+        )
+        return label[:24] + "…" if len(label) > 24 else label
+
+    @staticmethod
+    def _review_text(active: list[dict[str, Any]], current: dict[str, Any]) -> str:
+        lines: list[str] = []
+        for raw in active:
+            value = current.get(str(raw.get("key") or ""))
+            if isinstance(value, list):
+                shown = ", ".join(str(v) for v in value) or "—"
+            elif isinstance(value, bool):
+                shown = "да" if value else "нет"
+            else:
+                shown = str(value) if value else "—"
+            lines.append(f"{FormsBar._field_label(raw)}: {shown}")
+        return "   ·   ".join(lines) if lines else "(полей для ответа нет)"
 
     @staticmethod
     def _when_ok(fld: dict[str, Any], values: dict[str, Any]) -> bool:

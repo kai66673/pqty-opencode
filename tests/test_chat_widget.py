@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
+    QTabBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -843,14 +845,18 @@ def test_form_bar_when_conditions_and_field_kinds(wrig: WRig) -> None:
     bar = wrig.widget.forms
     spin = bar.findChild(QSpinBox)
     assert spin is not None
-    assert not spin.isVisible(), "when-condition hides the row initially"
+    tabs = bar.findChild(QTabBar)
+    assert tabs is not None and tabs.count() == 4, "3 field tabs + answer tab"
+    assert not tabs.isTabVisible(2), "when-condition hides the field's tab initially"
     assert spin.value() == 2
     combo = bar.findChild(QComboBox)
     assert combo is not None
     submit = next(b for b in bar.findChildren(QPushButton) if b.property("form_id") == "frm_2")
+    assert tabs.tabText(3) == "Ответить (1/2)", "gated field not a question yet"
     assert not submit.isEnabled(), "required choice pending"
     combo.setCurrentIndex(combo.findData("manual"))
-    assert spin.isVisible(), "when-condition re-evaluated on change"
+    assert tabs.isTabVisible(2), "when-condition re-evaluated on change"
+    assert tabs.tabText(3) == "Ответить (3/3)", "gated field counted once active"
     assert submit.isEnabled()  # boolean default + integer default answer themselves
     submit.click()
     assert wrig.client.form_replies == [
@@ -873,3 +879,169 @@ def test_form_for_other_session_is_ignored(wrig: WRig) -> None:
     wrig.store._on_raw_event(ev("q9", "form.created", {"form": other}))
     wrig.wait(50)
     assert not wrig.widget.forms.isVisible()
+
+
+def test_multi_field_form_gets_tui_tabs(wrig: WRig) -> None:
+    """>=2 fields (the multi-question case): TUI form.tsx shape - one tab per
+    question + a final answer tab with the live review and Submit."""
+    wrig.open()
+    _askq(wrig)  # QFORM: string-with-options + multiselect => 2 fields
+    bar = wrig.widget.forms
+    tabs = bar.findChild(QTabBar)
+    assert tabs is not None
+    assert tabs.count() == 3, "two question tabs + answer tab"
+    assert tabs.tabText(2) == "Ответить (0/2)", "answer tab counts answered/active"
+    pages = bar.findChild(QStackedWidget)
+    assert pages is not None and pages.currentIndex() == 0
+    combo = bar.findChild(QComboBox)
+    assert combo is not None and combo.count() >= 3, "placeholder + 2 options + custom"
+    tabs.setCurrentIndex(2)
+    assert pages.currentIndex() == 2, "answer tab switches the stack"
+    review = bar.findChild(QLabel, "form_review")
+    assert review is not None and "P3" in review.text()
+    tabs.setCurrentIndex(1)
+    assert pages.currentIndex() == 1
+
+
+def test_single_question_form_renders_flat_no_tabs(wrig: WRig) -> None:
+    """The ordinary one-question case (single string-with-options field) stays
+    tabless - the TUI single() rule."""
+    form = {
+        "id": "frm_1q",
+        "sessionID": "ses_1",
+        "title": "Questions",
+        "fields": [
+            {
+                "key": "q0",
+                "title": "One?",
+                "type": "string",
+                "options": [{"value": "A"}, {"value": "B"}],
+                "custom": True,
+            }
+        ],
+    }
+    wrig.open()
+    wrig.store._on_raw_event(ev("s1", "form.created", {"form": form}))
+    wrig.wait(50)
+    bar = wrig.widget.forms
+    assert bar.findChild(QTabBar) is None, "single() form: no tab strip"
+    combo = bar.findChild(QComboBox)
+    assert combo is not None and combo.isVisible()
+    submit = next(b for b in bar.findChildren(QPushButton) if b.property("form_id") == "frm_1q")
+    assert not submit.isEnabled()
+    combo.setCurrentIndex(combo.findData("A"))
+    assert submit.isEnabled()
+    submit.click()
+    assert wrig.client.form_replies == [("ses_1", "frm_1q", {"q0": "A"})]
+
+
+def test_tab_hidden_by_when_while_viewed_jumps_to_answer(wrig: WRig) -> None:
+    """User sits on a when-gated tab, changes the gating answer elsewhere ->
+    the tab disappears and the view moves to the answer tab (no dead page)."""
+    form = {
+        "id": "frm_w",
+        "sessionID": "ses_1",
+        "title": "Setup",
+        "fields": [
+            {
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "options": [{"value": "auto"}, {"value": "manual"}],
+            },
+            {
+                "key": "count",
+                "title": "Count",
+                "type": "integer",
+                "default": 2,
+                "when": [{"key": "mode", "op": "eq", "value": "manual"}],
+            },
+        ],
+    }
+    wrig.open()
+    wrig.store._on_raw_event(ev("w1", "form.created", {"form": form}))
+    wrig.wait(50)
+    bar = wrig.widget.forms
+    tabs = bar.findChild(QTabBar)
+    pages = bar.findChild(QStackedWidget)
+    assert tabs is not None and pages is not None
+    assert not tabs.isTabVisible(1), "count is gated behind mode=manual"
+    combo = bar.findChild(QComboBox)
+    assert combo is not None
+    combo.setCurrentIndex(combo.findData("manual"))
+    assert tabs.isTabVisible(1)
+    tabs.setCurrentIndex(1)
+    assert pages.currentIndex() == 1
+    combo.setCurrentIndex(combo.findData("auto"))  # gate closes under the user
+    assert not tabs.isTabVisible(1)
+    assert pages.currentIndex() == tabs.count() - 1, "moved to the answer tab"
+    combo.setCurrentIndex(combo.findData("manual"))  # reopen: user can revisit
+    assert tabs.isTabVisible(1)
+
+
+def test_answer_tab_gated_and_review_shows_choices(wrig: WRig) -> None:
+    wrig.open()
+    _askq(wrig)
+    bar = wrig.widget.forms
+    tabs = bar.findChild(QTabBar)
+    pages = bar.findChild(QStackedWidget)
+    assert tabs is not None and pages is not None
+    submit = _submit(bar)
+    assert not submit.isEnabled()
+    combo = bar.findChild(QComboBox)
+    assert combo is not None
+    combo.setCurrentIndex(combo.findData("Alpha"))
+    boxes = bar.findChildren(QCheckBox)
+    boxes[1].setChecked(True)  # option Y
+    assert tabs.tabText(2) == "Ответить (2/2)"
+    tabs.setCurrentIndex(2)
+    review = bar.findChild(QLabel, "form_review")
+    assert review is not None
+    assert "Alpha" in review.text() and "Y" in review.text()
+    assert submit.isEnabled()
+    submit.click()
+    assert wrig.client.form_replies == [("ses_1", "frm_q1", {"q0": "Alpha", "q1": ["Y"]})]
+
+
+def test_form_answered_by_other_client_just_vanishes(wrig: WRig) -> None:
+    """409 FormAlreadySettledError (another client answered first): no error
+    dialog, the bar simply closes and the waiting chip clears."""
+    from fakes import FakeFormAPIError
+
+    wrig.open()
+    _askq(wrig)
+    wrig.client.form_reply_errors = [FakeFormAPIError(409, "FormAlreadySettledError")]
+    bar = wrig.widget.forms
+    combo = bar.findChild(QComboBox)
+    assert combo is not None
+    combo.setCurrentIndex(combo.findData("Beta"))
+    for box in bar.findChildren(QCheckBox):
+        box.setChecked(True)
+    submit = _submit(bar)
+    assert submit.isEnabled()
+    submit.click()
+    wrig.wait(50)
+    assert not bar.isVisible(), "settled-elsewhere is not a user error"
+    assert "waiting answer" not in wrig.widget.state_label.text()
+
+
+def test_form_reply_transport_error_keeps_bar(wrig: WRig) -> None:
+    """A dead transport is NOT a settlement: the form stays pending, the bar
+    stays up, and the failure surfaces via storeError for the user to retry."""
+    from fakes import FakeFormAPIError
+
+    wrig.open()
+    _askq(wrig)
+    wrig.client.form_reply_errors = [FakeFormAPIError(400, "InvalidRequestError")]
+    errors: list[str] = []
+    _ = wrig.store.storeError.connect(errors.append)
+    bar = wrig.widget.forms
+    combo = bar.findChild(QComboBox)
+    assert combo is not None
+    combo.setCurrentIndex(combo.findData("Beta"))
+    for box in bar.findChildren(QCheckBox):
+        box.setChecked(True)
+    _submit(bar).click()
+    wrig.wait(50)
+    assert bar.isVisible()
+    assert any("form reply failed" in e for e in errors)

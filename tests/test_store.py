@@ -6,6 +6,7 @@ same entry point the SSE worker uses (``_on_raw_event``).
 """
 
 import copy
+from collections import deque
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from fakes import (
     HISTORY,
     TASK_HISTORY,
     FakeClient,
+    FakeFormAPIError,
     ev,
 )
 
@@ -363,3 +365,59 @@ def test_event_session_id_handles_nested_form_payload():
     assert OpenCodeSessionStore._event_session_id(nested) == "ses_x"
     assert OpenCodeSessionStore._event_session_id(plain) == "ses_y"
     assert OpenCodeSessionStore._event_session_id(empty) == ""
+
+
+# ------------------------------------------------- multi-client form races (C22)
+def test_reply_form_conflict_means_resolved_elsewhere(make_store):
+    """Another client answered first: 409 FormAlreadySettledError is not a
+    user error - drop the form locally, report False, no exception."""
+    client = FakeClient(forms=[dict(FORM)])
+    client.form_reply_errors = [FakeFormAPIError(409, "FormAlreadySettledError")]
+    store = make_store(client)
+    store.load_session("ses_3")
+    resolved: list[tuple[str, str]] = []
+
+    def on_resolved(sid: str, fid: str) -> None:
+        resolved.append((sid, fid))
+
+    _ = store.formResolved.connect(on_resolved)
+    assert store.reply_form("ses_3", "frm_1", {"q0": "Alpha"}) is False
+    assert store.pending_forms("ses_3") == []
+    assert resolved == [("ses_3", "frm_1")]
+    assert store.agent_state("ses_3") != AgentState.WAITING_FORM
+
+
+def test_reply_form_gone_404_is_dropped_too(make_store):
+    client = FakeClient(forms=[dict(FORM)])
+    client.form_reply_errors = [FakeFormAPIError(404, "FormNotFoundError")]
+    store = make_store(client)
+    store.load_session("ses_3")
+    assert store.reply_form("ses_3", "frm_1", {"q0": "Alpha"}) is False
+    assert store.pending_forms("ses_3") == []
+
+
+def test_reply_form_transport_error_keeps_form_pending(make_store):
+    """A transport/400 failure is NOT a settlement: the user may retry."""
+    client = FakeClient(forms=[dict(FORM)])
+    client.form_reply_errors = [ConnectionError("server gone away")]
+    store = make_store(client)
+    store.load_session("ses_3")
+    with pytest.raises(ConnectionError):
+        store.reply_form("ses_3", "frm_1", {"q0": "Alpha"})
+    assert [f["id"] for f in store.pending_forms("ses_3")] == ["frm_1"]
+
+
+def test_load_prunes_forms_answered_while_stream_blind(make_store):
+    """Two-client reality: the server's pending list is authoritative on
+    (re)load - a form we still carry (because SSE was down when the other
+    client answered) must be pruned, while a form created INSIDE the buffered
+    events survives even if the snapshot predates it (create/prune race)."""
+    client = FakeClient()  # server says: nothing pending
+    store = make_store(client)
+    store._forms.setdefault("ses_3", {})["frm_stale"] = {"id": "frm_stale"}
+    store._buffer["ses_3"] = deque(
+        [ev("b1", "form.created", {"form": {"id": "frm_new", "sessionID": "ses_3"}})]
+    )
+    store.load_session("ses_3")
+    ids = {f["id"] for f in store.pending_forms("ses_3")}
+    assert ids == {"frm_new"}, "stale form pruned, buffered creation protected"

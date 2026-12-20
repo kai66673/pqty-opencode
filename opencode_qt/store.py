@@ -340,19 +340,47 @@ class OpenCodeSessionStore(QObject):
         buffer = self._buffer.setdefault(session_id, deque(maxlen=BUFFER_LIMIT))
         if prefetched is not None:
             history, prefetched_permissions, prefetched_forms = prefetched
+            forms_snapshot: list[dict[str, Any]] | None = list(prefetched_forms)
         else:
-            prefetched_permissions = prefetched_forms = None
+            prefetched_permissions = None
+            forms_snapshot = None
             try:
                 history = self._client.list_messages(session_id)
             except Exception as exc:
                 _ = self._loading.pop(session_id, None)
                 self.storeError.emit(f"history load failed for {session_id}: {exc}")
                 return
+            # the pending-forms snapshot must be taken BEFORE the buffer is
+            # replayed: everything the server lists at snapshot time is
+            # authoritative (settled-elsewhile entries get pruned below), and
+            # forms created after the snapshot are protected via their
+            # buffered form.created events - no create/prune race
+            try:
+                forms_snapshot = self._client.list_forms(session_id)
+            except Exception as exc:
+                self.storeError.emit(f"form fetch failed for {session_id}: {exc}")
         self._apply_history(session_id, history)
         snapshot = self._snapshot_kind_counts(history)
         _ = self._loading.pop(session_id, None)
         pending_events = list(buffer)
         buffer.clear()
+        bucket = self._forms.setdefault(session_id, {})
+        # None snapshot (list_forms failed): keep what we carry, prune nothing
+        snapshot_ids: set[str] = set(bucket) if forms_snapshot is None else set()
+        if forms_snapshot:
+            for form in forms_snapshot:
+                fid = str(form.get("id") or "")
+                if not fid:
+                    continue
+                snapshot_ids.add(fid)
+                if fid not in bucket:
+                    bucket[fid] = form
+                    self.formAsked.emit(form)
+        buffered_creations = {
+            str(((event.get("data") or {}).get("form") or {}).get("id") or "")
+            for event in pending_events
+            if event.get("type") == "form.created"
+        }
         self._skip_ords = snapshot
         try:
             for event in pending_events:
@@ -372,19 +400,10 @@ class OpenCodeSessionStore(QObject):
                 self.permissionAsked.emit(req)
         except Exception as exc:
             self.storeError.emit(f"permission fetch failed for {session_id}: {exc}")
-        # ...and the same for pending forms (the agent may have asked already).
-        try:
-            forms = (
-                prefetched_forms
-                if prefetched_forms is not None
-                else self._client.list_forms(session_id)
-            )
-            for form in forms:
-                if form.get("id"):
-                    self._forms.setdefault(session_id, {})[form["id"]] = form
-                    self.formAsked.emit(form)
-        except Exception as exc:
-            self.storeError.emit(f"form fetch failed for {session_id}: {exc}")
+        # Prune stale forms: an answer that arrived while our SSE stream was
+        # blind leaves entries the (re)fetched pending list no longer contains.
+        for fid in [f for f in bucket if f not in snapshot_ids and f not in buffered_creations]:
+            _ = bucket.pop(fid, None)
         self._seed_agent_state(session_id)
         self.historyLoaded.emit(session_id)
 
@@ -491,13 +510,32 @@ class OpenCodeSessionStore(QObject):
     def pending_forms(self, session_id: str) -> list[dict[str, Any]]:
         return list(self._forms.get(session_id, {}).values())
 
-    def reply_form(self, session_id: str, form_id: str, answer: dict[str, Any]) -> None:
-        self._client.reply_form(session_id, form_id, answer)
+    def reply_form(self, session_id: str, form_id: str, answer: dict[str, Any]) -> bool:
+        """Deliver an answer; True when the server accepted it.
+
+        Multi-client reality (verified live): another client may have answered
+        first - the server then answers 409 ``FormAlreadySettledError`` (or 404
+        ``FormNotFoundError``). That is not a user error: the form simply
+        resolved elsewhere, so drop it locally and report False (the bar
+        rebuilds via ``formResolved``). A 400 (bad answer) or a transport
+        error keeps the form pending and re-raises.
+        """
+        try:
+            self._client.reply_form(session_id, form_id, answer)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) in (404, 409):
+                bucket = self._forms.get(session_id, {})
+                if bucket.pop(form_id, None) is not None:
+                    self.formResolved.emit(session_id, form_id)
+                    self._update_agent_state(session_id)
+                return False
+            raise
         # optimistic: form.replied usually loops back over SSE, but do not wait
         bucket = self._forms.get(session_id, {})
         if bucket.pop(form_id, None) is not None:
             self.formResolved.emit(session_id, form_id)
             self._update_agent_state(session_id)
+        return True
 
     def agent_state(self, session_id: str) -> AgentState:
         return self._agent_state.get(session_id, AgentState.IDLE)

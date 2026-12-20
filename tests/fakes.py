@@ -94,6 +94,19 @@ CHILD_HISTORY: list[dict[str, Any]] = [
 ]
 
 
+class FakeFormAPIError(RuntimeError):
+    """Mimics OpenCodeAPIError for form replies (status_code drives the
+    store's settled-elsewhere path)."""
+
+    status_code: int
+    tag: str
+
+    def __init__(self, status_code: int, tag: str):
+        super().__init__(f"HTTP {status_code} {tag}")
+        self.status_code = status_code
+        self.tag = tag
+
+
 class FakeClient:
     def __init__(
         self,
@@ -127,6 +140,7 @@ class FakeClient:
         self.permissions: list[dict[str, Any]] = list(permissions)
         self.forms: list[dict[str, Any]] = list(forms)
         self.form_replies: list[tuple[str, str, dict[str, Any]]] = []
+        self.form_reply_errors: list[Exception] = []
         self.active: set[str] = set(active)
         self.store: OpenCodeSessionStore | None = None
         self.during_fetch_events: list[dict[str, Any]] = list(during_fetch_events)
@@ -155,6 +169,8 @@ class FakeClient:
 
     def reply_form(self, sid: str, form_id: str, answer: dict[str, Any]) -> None:
         self.form_replies.append((sid, form_id, answer))
+        if self.form_reply_errors:
+            raise self.form_reply_errors.pop(0)
 
     def list_models(self) -> list[dict[str, Any]]:
         return [{"id": "fake-model", "modelID": "fake-model", "limit": {"context": 100000}}]
