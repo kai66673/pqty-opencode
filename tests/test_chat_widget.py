@@ -1077,6 +1077,42 @@ def test_form_reply_transport_error_keeps_bar(wrig: WRig) -> None:
 
 
 # ------------------------------------------------ user file attachments (C23)
+def test_chip_rebuilds_keep_layout_intact(tmp_path: Path, wrig: WRig) -> None:
+    """Regression (live Wayland report "the strip has no layout"): takeAt'ing
+    the persistent 📎 button without re-inserting it leaves it parented but
+    layout-less - Qt parks it at (0,0) and paints it OVER the chips, while
+    the empty draft makes the strip look layout-less. Also: a composite chip
+    is a plain QWidget and must be shown, or addWidget leaves it invisible."""
+    a, b = tmp_path / "a.py", tmp_path / "b.py"
+    for f in (a, b):
+        _ = f.write_text("x\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.attach_files([str(a), str(b)])  # strip visible -> layout active
+    wrig.wait(50)
+    lay = wrig.widget.chips_bar.layout()
+    assert lay is not None
+    assert wrig.widget.attach_btn.geometry().x() > 0, "layout must place the picker"
+    for _ in range(3):
+        wrig.widget._refresh_chips()
+    wrig.wait(50)
+    assert lay.indexOf(wrig.widget.attach_btn) == 0, "picker stays the first item"
+    # nothing may sit at (0,0): a layout-less orphan is parked there and
+    # painted over the strip (children *inside* a chip legitimately live at
+    # (0,0) of the chip, so only direct strip children are checked)
+    for child in wrig.widget.chips_bar.findChildren(
+        QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly
+    ):
+        assert child.geometry().x() > 0, f"(0,0) orphan: {child.objectName()}"
+    assert lay.indexOf(wrig.widget._attach_clear_btn) == 3  # after both chips
+    for chip in wrig.widget.chips_bar.findChildren(QWidget):
+        if chip is not wrig.widget.chips_bar:
+            assert chip.isVisible(), f"{chip.objectName()} hidden inside a visible strip"
+    wrig.widget.clear_attached_files()
+    wrig.widget._refresh_chips()
+    assert lay.indexOf(wrig.widget.attach_btn) == 0
+    assert lay.indexOf(wrig.widget._attach_clear_btn) == 1
+
+
 def test_attach_multiple_files_dedups_and_sends(tmp_path: Path, wrig: WRig) -> None:
     a, b = tmp_path / "one.py", tmp_path / "two.py"
     _ = a.write_text("A\n", encoding="utf-8")

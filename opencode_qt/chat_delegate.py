@@ -378,7 +378,7 @@ def _pair_diff_peers(lines: list[str]) -> dict[int, str]:
 
 
 def _mix_hex(a: str, b: str, t: float) -> str:
-    return _mix(QColor(a), QColor(b), t).name(QColor.NameFormat.HexRgb)
+    return mix(QColor(a), QColor(b), t).name(QColor.NameFormat.HexRgb)
 
 
 def diff_to_qthtml(text: str, dark: bool = False) -> str:
@@ -439,7 +439,7 @@ def escaped_pre(text: str, extra_style: str = "") -> str:
     )
 
 
-def _mix(a: QColor, b: QColor, t: float) -> QColor:
+def mix(a: QColor, b: QColor, t: float) -> QColor:
     return QColor(
         int(a.red() + (b.red() - a.red()) * t),
         int(a.green() + (b.green() - a.green()) * t),
@@ -771,7 +771,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             doc.setHtml(wrap + html + "</div>")
         elif kind is BlockKind.REASONING:
             doc.setDefaultFont(base)
-            grey = _mix(self._c(option, "Text"), self._c(option, "Base"), 0.45)
+            grey = mix(self._c(option, "Text"), self._c(option, "Base"), 0.45)
             style = "font-family:sans-serif; font-style:italic; color:" + grey.name()
             doc.setHtml(escaped_pre(block.text, style))
         elif kind is BlockKind.DIFF:
@@ -808,7 +808,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
                 # C21: question tool - picked options green, unpicked dimmed,
                 # the header/question lines keep the plain text color
                 ok = "#3fb950" if dark else "#1a7f37"
-                muted = _mix(self._c(option, "Text"), self._c(option, "Base"), 0.45).name()
+                muted = mix(self._c(option, "Text"), self._c(option, "Base"), 0.45).name()
                 rows: list[str] = []
                 for line in block.text.splitlines():
                     safe = html_mod.escape(line.replace("\t", "    "))
@@ -890,7 +890,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         if card.role == "user":
             # only a faint blue tint (0.16): strong Highlight wash competed
             # with the blue role badge and file-link text (user feedback)
-            fill = _mix(
+            fill = mix(
                 RecursiveCardDelegate._c(option, "Base"),
                 RecursiveCardDelegate._c(option, "Highlight"),
                 0.16,
@@ -900,14 +900,14 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         if card.role == "assistant":
             # ROADMAP B8: assistant cards must read as cards too - a bare
             # outline over the (possibly wallpapered) viewport was too weak
-            fill = _mix(
+            fill = mix(
                 RecursiveCardDelegate._c(option, "Base"),
                 RecursiveCardDelegate._c(option, "Window"),
                 0.75,
             )
             fill.setAlpha(120)
             return fill
-        fill = _mix(
+        fill = mix(
             RecursiveCardDelegate._c(option, "Base"),
             RecursiveCardDelegate._c(option, "Window"),
             0.7,
@@ -933,7 +933,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             return RecursiveCardDelegate._c(option, "Highlight")
         if status == "error":
             return QColor("#cf222e")
-        return _mix(
+        return mix(
             RecursiveCardDelegate._c(option, "Text"), RecursiveCardDelegate._c(option, "Base"), 0.5
         )
 
@@ -970,7 +970,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         origin = option.rect.topLeft()
         painter.translate(float(origin.x()), float(origin.y()))
 
-        border = _mix(self._c(option, "Text"), self._c(option, "Window"), 0.72)
+        border = mix(self._c(option, "Text"), self._c(option, "Window"), 0.72)
         border.setAlpha(110)
         painter.setPen(QPen(border))
         painter.setBrush(QBrush(lay.fill) if lay.fill is not None else Qt.BrushStyle.NoBrush)
@@ -1124,7 +1124,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         title = block.title or block.kind.value
         title_col = self._c(option, "Text")
         if block.kind is BlockKind.REASONING:
-            title_col = _mix(title_col, self._c(option, "Base"), 0.45)
+            title_col = mix(title_col, self._c(option, "Base"), 0.45)
         refs = block.refs
         fpath = refs.get("path")
         if entry.path_rect is not None and isinstance(fpath, str) and fpath and fpath in title:

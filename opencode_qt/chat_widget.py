@@ -23,7 +23,13 @@ from collections.abc import Iterable
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QKeyEvent
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeyEvent,
+    QPalette,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -45,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from .chat_controller import ChatController
+from .chat_delegate import mix
 from .chat_view import ChatListView
 from .context import (
     ChatContextProvider,
@@ -766,12 +773,18 @@ class OpenCodeChatWidget(QWidget):
         # auto-cleared after a send is accepted by the server.
         self.chips_bar = QFrame(self)
         self.chips_bar.setObjectName("context-chips")
+        # C23 follow-up (live Wayland finding): Fusion draws plain QToolButtons
+        # flat and the 📎 color-emoji glyph lands dark-on-dark - on a real
+        # desktop the strip read as "no layout at all". Panel + button chrome
+        # from palette mixes (same language as the card tints), emoji kept as
+        # decoration only, never as sole content.
+        self._apply_chips_strip_style()
         self._chips_lay = QHBoxLayout(self.chips_bar)
-        self._chips_lay.setContentsMargins(8, 2, 8, 2)
+        self._chips_lay.setContentsMargins(8, 4, 8, 4)
         self._chips_lay.setSpacing(6)
         self.attach_btn = QToolButton(self.chips_bar)
         self.attach_btn.setObjectName("attach-button")
-        self.attach_btn.setText("📎")
+        self.attach_btn.setText("📎 файл")
         self.attach_btn.setAccessibleName("attach-files")
         self.attach_btn.setToolTip(
             "Прикрепить файлы к следующему сообщению (можно несколько или перетащить)"
@@ -1066,22 +1079,53 @@ class OpenCodeChatWidget(QWidget):
         directory = self._store.session_directory(session_id or "") if session_id else None
         self.view.set_base_dir(directory or self._store.directory)
 
+    def _apply_chips_strip_style(self) -> None:
+        """Palette-derived QSS for the attachment strip (mirrors the delegate's
+        card tints): a slightly recessed panel, pill-framed chips, and real
+        button chrome for every control in it. Addressed by objectName, not
+        by element type: a descendant `QToolButton` selector leaks into the
+        composite user-chip widgets and wrecks their child geometry."""
+        pal = self.palette()
+        base = pal.color(QPalette.ColorRole.Base)
+        window = pal.color(QPalette.ColorRole.Window)
+        text = pal.color(QPalette.ColorRole.Text)
+        bg = mix(base, window, 0.5).name()
+        border = mix(text, base, 0.66).name()
+        self.chips_bar.setStyleSheet(
+            f"#context-chips {{ background: {bg}; border-bottom: 1px solid {border}; }}"
+            "#context-chip {"  # composite user chip: pill around label + ✕
+            f" border: 1px solid {border}; border-radius: 8px; padding: 0 4px; }}"
+            f"#attach-button, #clear-attachments-button, #provider-chip,"
+            f"#detach-file-button {{ border: 1px solid {border};"
+            " border-radius: 4px; padding: 1px 7px; }"
+            f"#provider-chip:checked {{ background: {border}; }}"
+        )
+
     def _refresh_chips(self) -> None:
-        # tear down only the dynamic chips; the persistent 📎 button and the
-        # "очистить" button live for the widget's lifetime (deleting them per
-        # rebuild would leave dangling wrappers)
-        persistent = (self.attach_btn, self._attach_clear_btn)
-        while self._chips_lay.count() > 0:
-            item = self._chips_lay.takeAt(0)
+        # Rebuild only the DYNAMIC part of the strip. The persistent 📎
+        # button stays the layout's first item forever: takeAt'ing a
+        # persistent button without a matching re-insert leaves it parented
+        # but layout-less, and Qt parks such orphans at (0,0) - invisible in
+        # geometry yet painted ON TOP of the chips (found live on Wayland:
+        # the 📎 glyph drew over the first chip's label, and with an empty
+        # draft the strip read as "no layout at all"). The "очистить" button
+        # moves: it is taken from the tail and re-added after the chips.
+        lay = self._chips_lay
+        if lay.indexOf(self.attach_btn) != 0:  # (re)anchor the picker at the head
+            lay.insertWidget(0, self.attach_btn)
+        clear = self._attach_clear_btn
+        while lay.count() > 1:  # index 0: the attach button stays in place
+            item = lay.takeAt(1)
             if item is None:
                 break
             widget = item.widget()
-            if widget is None or widget in persistent:
-                continue  # persistent buttons are re-inserted below
-            # immediate unlink: deleteLater alone would leave stale children
-            # visible to findChildren until the next loop pass
-            widget.setParent(None)
-            widget.deleteLater()
+            if widget is clear:
+                continue  # re-added after the new chips below
+            if widget is not None:
+                # immediate unlink: deleteLater alone would leave stale
+                # children visible to findChildren until the next loop pass
+                widget.setParent(None)
+                widget.deleteLater()
         provider = self._context_provider
         provider_attachments: list[ContextAttachment] = []
         if provider is not None:
@@ -1094,16 +1138,20 @@ class OpenCodeChatWidget(QWidget):
                 if a.path is None or a.path not in self._user_files_set
             ]
         for a in self._pending_user_attachments():
-            self._chips_lay.addWidget(self._make_close_chip(a))
+            chip = self._make_close_chip(a)
+            chip.show()  # composite chip is a plain QWidget: it must be shown
+            self._chips_lay.addWidget(chip)
         for a in provider_attachments:
             key = (a.kind, a.uri)
             chip = QToolButton(self.chips_bar)
+            chip.setObjectName("provider-chip")
             chip.setCheckable(True)
             chip.setChecked(key not in self._chips_off)
             chip.setText("📎 " + a.name)
             tip = a.uri if not a.uri.startswith("data:") else "data:text/plain (diagnostics)"
             chip.setToolTip(f"{a.kind}: {tip}" if len(tip) < 200 else f"{a.kind}: {tip[:80]}…")
             _ = chip.toggled.connect(lambda on, k=key: self._on_chip_toggled(k, on))
+            chip.show()
             self._chips_lay.addWidget(chip)
         self._attach_clear_btn.setVisible(bool(self._user_files))
         self._chips_lay.addWidget(self._attach_clear_btn)
@@ -1120,12 +1168,14 @@ class OpenCodeChatWidget(QWidget):
         6.12, so the chip is composed). Clicking ✕ removes it for good -
         unlike a provider chip, which only toggles off for this send."""
         chip = QWidget(self.chips_bar)
+        chip.setObjectName("context-chip")
         lay = QHBoxLayout(chip)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
         label = QLabel("📎 " + a.name, chip)
         label.setToolTip(f"прикреплённый пользователем файл: {a.path}")
         close = QToolButton(chip)
+        close.setObjectName("detach-file-button")
         close.setText("✕")  # ✕ (ruff flags the multiplication sign as ambiguous)
         close.setAccessibleName("detach-file")
         close.setToolTip("убрать файл из аттача")
