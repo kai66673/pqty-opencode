@@ -1156,12 +1156,11 @@ class OpenCodeChatWidget(QWidget):
         self._attach_clear_btn.setVisible(bool(self._user_files))
         self._chips_lay.addWidget(self._attach_clear_btn)
         self._chips_lay.addStretch(1)
-        # visible with a provider set even when nothing is attached yet: the
-        # 📎 picker must be reachable by click, not only by drag&drop (a demo
-        # host with an empty file dock has no context chips, but attaching
-        # files is still the point). With no provider and no draft the strip
-        # stays hidden - there would be nothing to show.
-        self.chips_bar.setVisible(bool(provider or self._user_files))
+        # visible when there is anything to show - chips or a user draft (the
+        # picker button rides along and stays reachable); a provider that
+        # yields no attachments under the current policy does NOT hold the
+        # strip open empty
+        self.chips_bar.setVisible(bool(provider_attachments or self._user_files))
 
     def _make_close_chip(self, a: ContextAttachment) -> QWidget:
         """User attachment: label + a real ✕ button (no close-button API in PySide

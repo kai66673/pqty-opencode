@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from .chat_widget import OpenCodeChatWidget
-from .context import ContextDiagnostic, ContextSelection
+from .context import ContextDiagnostic, ContextPolicy, ContextSelection
 from .store import OpenCodeSessionStore
 
 #: hard cap for the demo viewer - beyond this we refuse to slurp the file
@@ -121,7 +121,12 @@ class ChatDemoWindow(QMainWindow):
                 f"выделено строк: {self._selection_lines()}" if ok else "", 4000
             )
         )
-        self.chat.set_context_provider(self)
+        # provider feeds the viewer's SELECTION into sends (an explicit user
+        # gesture); a plain link-click only emits fileRequested + opens the
+        # dock to read - it no longer turns the opened file into an attachment
+        # (ContextPolicy.attach_current_file is off by default since the C23
+        # field report; hosts wanting ambient IDE context opt in explicitly)
+        self.chat.set_context_provider(self, policy=ContextPolicy(attach_current_file=False))
 
         self.conn_label = QLabel("SSE: —", self)
         self.server_label = QLabel(server_label, self)
@@ -151,6 +156,8 @@ class ChatDemoWindow(QMainWindow):
         _ = new_action.setShortcut("Ctrl+N")
         refresh_action = file_menu.addAction("&Обновить список сессий", self.refresh_sessions)
         _ = refresh_action.setShortcut("Ctrl+R")
+        attach_action = file_menu.addAction("&Прикрепить текущий файл", self._attach_current_file)
+        _ = attach_action.setShortcut("Ctrl+T")
         quit_action = file_menu.addAction("&Выход", self.close)
         _ = quit_action.setShortcut("Ctrl+Q")
         help_menu = bar.addMenu("&Справка")
@@ -264,6 +271,16 @@ class ChatDemoWindow(QMainWindow):
     # ChatContextProvider (structural protocol, see context.py)
     def current_file(self) -> str | None:
         return self._viewer_path
+
+    def _attach_current_file(self) -> None:
+        """Deliberate attach of the file open in the dock (menu Файл ->
+        Прикрепить, Ctrl+T): link-clicks only open files for reading, so the
+        only way an opened file reaches a send is this explicit gesture."""
+        path = self._viewer_path
+        if path is None:
+            self.statusBar().showMessage("в доке «Файл» нет открытого файла", 4000)
+            return
+        self.chat.attach_files([path])
 
     def _selection_lines(self) -> int:
         lines = self._cursor_selection()

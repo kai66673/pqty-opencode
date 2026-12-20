@@ -57,8 +57,11 @@ class ChatContextProvider(Protocol):
 @dataclass
 class ContextPolicy:
     attach_selection: bool = True
-    #: whole current file, but only when there is no selection in that file
-    attach_current_file: bool = True
+    #: whole current file. Off by default (user call on the C23 demo): opening
+    #: a file to READ it (click-to-open) must not silently become a prompt
+    #: attachment - explicit user attachments (📎/drop) are the way. Hosts that
+    #: want IDE-style ambient context opt in with ``attach_current_file=True``.
+    attach_current_file: bool = False
     attach_diagnostics: bool = True
     #: local pre-check for whole-file attachments (bytes)
     max_file_bytes: int = 512_000

@@ -73,9 +73,14 @@ def test_selection_becomes_range_uri(tmp_path: Path) -> None:
     assert a.uri == f"file://{f}?start=2&end=3"
     assert a.name == "mod.py:L2-3"
     assert a.to_prompt_file() == {"uri": a.uri, "name": "mod.py:L2-3"}
-    # the same file is NOT additionally attached whole
-    att2 = build_attachments(FakeProvider(current=str(f), sel=ContextSelection(str(f), 1, 2)))
+    # the same file is NOT additionally attached whole (opt-in ambient policy)
+    att2 = build_attachments(
+        FakeProvider(current=str(f), sel=ContextSelection(str(f), 1, 2)),
+        ContextPolicy(attach_current_file=True),
+    )
     assert [x.kind for x in att2] == ["selection"]
+    # ...and under the DEFAULT policy an open file alone attaches nothing
+    assert build_attachments(FakeProvider(current=str(f))) == []
 
 
 def test_swapped_and_single_line_selections(tmp_path: Path) -> None:
@@ -91,7 +96,8 @@ def test_swapped_and_single_line_selections(tmp_path: Path) -> None:
 def test_path_with_spaces_is_percent_encoded(tmp_path: Path) -> None:
     f = tmp_path / "with space.md"
     _ = f.write_text("x\n", encoding="utf-8")
-    a = build_attachments(FakeProvider(current=str(f)))[0]
+    pol = ContextPolicy(attach_current_file=True)
+    a = build_attachments(FakeProvider(current=str(f)), pol)[0]
     assert " " not in a.uri
     assert a.uri == f"file://{tmp_path}/with%20space.md"
 
@@ -99,11 +105,21 @@ def test_path_with_spaces_is_percent_encoded(tmp_path: Path) -> None:
 def test_whole_file_only_when_missing_or_small(tmp_path: Path) -> None:
     big = tmp_path / "big.py"
     _ = big.write_bytes(b"x" * 2000)
-    pol = ContextPolicy(max_file_bytes=1000)
+    pol = ContextPolicy(max_file_bytes=1000, attach_current_file=True)
     assert build_attachments(FakeProvider(current=str(big)), pol) == []
-    assert build_attachments(FakeProvider(current=str(big))).__len__() == 1
+    assert (
+        build_attachments(
+            FakeProvider(current=str(big)), ContextPolicy(attach_current_file=True)
+        ).__len__()
+        == 1
+    )
     # missing/deleted file is skipped
-    assert build_attachments(FakeProvider(current=str(tmp_path / "gone.py"))) == []
+    assert (
+        build_attachments(
+            FakeProvider(current=str(tmp_path / "gone.py")), ContextPolicy(attach_current_file=True)
+        )
+        == []
+    )
 
 
 def test_diagnostics_data_uri_roundtrip() -> None:
@@ -129,16 +145,16 @@ def test_deterministic_order_and_truncation(tmp_path: Path) -> None:
         sel=ContextSelection(str(tmp_path / "other.py"), 1, 1),
         diags=[ContextDiagnostic("x", 1, "err", "m")],
     )
-    full = build_attachments(provider)
+    full = build_attachments(provider, ContextPolicy(attach_current_file=True))
     assert [a.kind for a in full] == ["selection", "file", "diagnostics"]
-    pol = ContextPolicy(max_attachments=2)
+    pol = ContextPolicy(max_attachments=2, attach_current_file=True)
     assert [a.kind for a in build_attachments(provider, pol)] == ["selection", "file"]
 
 
 def test_policy_switches_and_broken_provider(tmp_path: Path) -> None:
     f = tmp_path / "p.py"
     _ = f.write_text("q\n", encoding="utf-8")
-    pol = ContextPolicy(attach_selection=False, attach_diagnostics=False)
+    pol = ContextPolicy(attach_selection=False, attach_diagnostics=False, attach_current_file=True)
     only_file = build_attachments(
         FakeProvider(current=str(f), sel=ContextSelection(str(f), 1, 1)), pol
     )

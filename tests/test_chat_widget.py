@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from opencode_qt import (
     ContextAttachment,
     ContextDiagnostic,
+    ContextPolicy,
     ContextSelection,
     OpenCodeChatWidget,
     OpenCodeSessionStore,
@@ -1200,20 +1201,25 @@ def test_attach_picker_button_is_exposed(tmp_path: Path, wrig: WRig) -> None:
 
 
 def test_strip_opens_for_picker_with_a_provider(tmp_path: Path, wrig: WRig) -> None:
-    """A host that provides context but has nothing attached right now (empty
-    file dock) must still reach the 📎 button by click - the strip opens for
-    the picker; without a provider and with an empty draft it stays hidden."""
+    """A host that feeds real context chips keeps the strip open, so the 📎
+    picker is reachable by click; a provider that yields nothing under the
+    policy (or none at all) does not hold an empty strip open - attach then
+    goes through drag&drop."""
     f = tmp_path / "later.py"
-    _ = f.write_text("x\n", encoding="utf-8")
+    _ = f.write_text("line1\nline2\n", encoding="utf-8")
     wrig.open()
-    wrig.widget.set_context_provider(_NoFileProvider())  # provider on, nothing open
+    wrig.widget.set_context_provider(_CtxProvider(str(f), 1, 2))  # a live selection chip
     assert wrig.wait_until(lambda: wrig.widget.chips_bar.isVisible()), (
-        "strip must open for the picker, not only for chips"
+        "strip must open alongside its chips"
     )
     assert _attach_btn(wrig.widget).isVisible()
-    assert _chips(wrig.widget) == [] and _close_btns(wrig.widget) == []
+    assert _chips(wrig.widget) != [] and _close_btns(wrig.widget) == []
     wrig.widget.attach_files([str(f)])
     assert len(_close_btns(wrig.widget)) == 1
+    wrig.widget.set_context_provider(_NoFileProvider())  # provider yields nothing
+    wrig.widget.clear_attached_files()
+    wrig.widget._refresh_chips()
+    assert not wrig.widget.chips_bar.isVisible()
 
 
 def test_clear_button_drops_the_whole_draft(tmp_path: Path, wrig: WRig) -> None:
@@ -1234,7 +1240,10 @@ def test_user_attachment_supersedes_provider_chip(tmp_path: Path, wrig: WRig) ->
     f = tmp_path / "both.py"
     _ = f.write_text("line1\nline2\n", encoding="utf-8")
     wrig.open()
-    wrig.widget.set_context_provider(_CtxProvider(str(f), 0, 0))  # current_file only
+    # ambient whole-file context is opt-in on the policy (default is off)
+    _ = wrig.widget.set_context_provider(
+        _CtxProvider(str(f), 0, 0), policy=ContextPolicy(attach_current_file=True)
+    )
     assert wrig.wait_until(lambda: wrig.widget.chips_bar.isVisible())
     assert len(_chips(wrig.widget)) == 1  # provider's file chip
     wrig.widget.attach_files([str(f)])
@@ -1243,6 +1252,23 @@ def test_user_attachment_supersedes_provider_chip(tmp_path: Path, wrig: WRig) ->
     assert len(_chips(wrig.widget)) == 0, "provider chip for the same path is gone"
     pending = wrig.widget.pending_attachments()
     assert len(pending) == 1 and pending[0].path == str(f)
+
+
+def test_current_file_not_attached_by_default(tmp_path: Path, wrig: WRig) -> None:
+    """A host that merely has a file OPEN (link-click -> viewer dock) must not
+    put it into the strip or the send: opening to read is not attaching. The
+    same provider attached explicitly by the user still goes through."""
+    f = tmp_path / "opened.py"
+    _ = f.write_text("line1\nline2\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.set_context_provider(_CtxProvider(str(f), 0, 0))  # default policy
+    wrig.widget._refresh_chips()
+    assert not wrig.widget.chips_bar.isVisible()  # nothing to show
+    assert wrig.widget.pending_attachments() == []
+    wrig.widget.input.setPlainText("look")
+    wrig.widget.send()
+    assert wrig.wait_until(lambda: bool(wrig.client.prompts))
+    assert "files" not in wrig.client.prompts[-1][2], "no ambient file attachment"
 
 
 def test_attach_directory_and_missing_paths_ignored(tmp_path: Path, wrig: WRig) -> None:
