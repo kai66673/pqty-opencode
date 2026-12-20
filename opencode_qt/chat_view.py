@@ -253,7 +253,16 @@ class ChatListView(QListView):
         self._maybe_load_older()
 
     def _maybe_load_older(self) -> None:
-        if self._older_pending or self.verticalScrollBar().value() > OLDER_PREFETCH_PX:
+        if self._older_pending:
+            return
+        bar = self.verticalScrollBar()
+        # the px zone is not the whole story: with a head card taller than
+        # viewport + OLDER_PREFETCH_PX an upward key step ends exactly on its
+        # bottom edge (QListView parks current there), leaving the bar above
+        # the zone forever - while the first loaded card already fills the
+        # viewport. Head-visible means the user is at the start as far as the
+        # list can take them: that is late enough to fetch.
+        if bar.value() > OLDER_PREFETCH_PX and self._anchor_row() > 0:
             return
         if not self._controller.has_older():
             return
@@ -368,6 +377,12 @@ class ChatListView(QListView):
         key = event.key()
         if model.rowCount() == 0 or key not in (Qt.Key.Key_Home, Qt.Key.Key_End):
             super().keyPressEvent(event)
+            # a key press that QListView cannot answer moves nothing at all
+            # (current already at row 0: no cursor move, no bar change, no
+            # valueChanged) - to the user such presses feel dropped. Re-run
+            # the lazy-history gate: trying to go further up at the start of
+            # the loaded window is itself the request to load more.
+            self._maybe_load_older()
             return
         bar = self.verticalScrollBar()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:

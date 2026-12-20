@@ -32,6 +32,7 @@ from opencode_qt.chat_delegate import (
     markdown_to_qthtml,
 )
 from opencode_qt.chat_model import CardRole, RevisionRole
+from opencode_qt.chat_view import OLDER_PREFETCH_PX
 
 
 def _mouse(
@@ -2472,3 +2473,97 @@ def test_scroll_to_top_prefetches_one_page_per_burst(qapp: QApplication) -> None
     assert rig.view.can_load_older() is False
     _settle(rig, lambda: True, timeout_ms=150)
     assert rig.model.rowCount() == 450, "an exhausted cursor fetches nothing further"
+
+
+def _giant_head_history() -> list[dict[str, object]]:
+    """450 messages whose oldest-IN-WINDOW card (msg index 250 of a 200-window)
+    unfolds ~1800 px tall: above the 500 px viewport plus the 600 px prefetch
+    zone, so an upward key step parks it exactly on the viewport's bottom edge
+    - the bar freezes above the px zone forever."""
+    hist: list[dict[str, object]] = [
+        {"id": f"msg_p{i}", "type": "user", "text": f"pre {i}", "time": {"created": i}}
+        for i in range(250)
+    ]
+    body = "giant line " + ("abcdefghij " * 12)
+    parts = [{"type": "text", "text": "\n".join(body for _ in range(15))} for _ in range(5)]
+    # 5 text blocks x ~15 wrapped lines: the CARD escapes the C20 fold (units
+    # < CARD_FOLD_UNITS=6) and each block stays under TEXT_COLLAPSE_CHARS, so
+    # the head card unfolds at ~1800 px - above viewport + prefetch zone.
+    hist.append(
+        {
+            "id": "msg_big",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 1000},
+            "content": parts,
+        }
+    )
+    hist.extend(
+        {
+            "id": f"msg_q{i}",
+            "type": "user",
+            "text": f"post {i}",
+            "time": {"created": 2000 + i},
+        }
+        for i in range(199)
+    )
+    return hist
+
+
+def test_up_key_at_giant_head_card_bottom_still_fetches(qapp: QApplication) -> None:
+    """The stuck-at-head case: current already at row 0, QListView cannot walk
+    further - the key press moves nothing and emits no valueChanged. The press
+    itself must count as "higher, please": the gate opens on the head card
+    being visible even though the bar never enters the px zone."""
+    rig = Rig(qapp, history=_giant_head_history())  # type: ignore[arg-type]
+    model, view = rig.model, rig.view
+    bar = view.verticalScrollBar()
+    assert model.rowCount() == 200 and view.can_load_older() is True
+    consumed: list[int] = []
+    view.set_older_fetcher(lambda: consumed.append(1))  # absorb the moving trigger
+    # park the head card exactly where a native upward cursor move parks an
+    # oversized current: its bottom edge at the viewport bottom. Computed in
+    # content coordinates (visualRect is viewport-relative at the current bar
+    # position; scrollTo's position hints do not express this landing).
+    view.setCurrentIndex(model.index(0))
+    vr0 = view.visualRect(model.index(0))
+    bar.setValue(vr0.top() + bar.value() + vr0.height() + 1 - view.viewport().height())
+    assert _settle(rig, lambda: bool(consumed)), "head visible opened the gate"
+    assert bar.value() > OLDER_PREFETCH_PX, "stuck above the px prefetch zone"
+    assert model.rowCount() == 200, "the absorbed fetcher applied no page"
+    view.set_older_fetcher(None)  # controller synchronous path
+
+    # Up at row 0: QAbstractItemView cannot move further, so it IGNORES the
+    # event entirely (the literal "lost key press") - the view-level check
+    # after super() still has to open the gate
+    up = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier)
+    view.keyPressEvent(up)
+    assert _settle(rig, lambda: model.rowCount() == 400), "a stuck press still loads"
+    assert view.can_load_older() is True, "the fake walk needs one more page"
+
+    # from there navigation walks normally again (current shifted down with
+    # the prepend); reaching the top by wheel-style jump pulls the last page
+    bar.setValue(0)
+    assert _settle(rig, lambda: model.rowCount() == 450)
+    assert view.can_load_older() is False
+
+
+def test_mid_window_key_navigation_never_prefetches(qapp: QApplication) -> None:
+    """The other side of the gate: arrow keys walking currentIndex through the
+    middle of the window must not pull pages, even though every press re-runs
+    the check."""
+    rig = Rig(qapp, history=long_history(450))
+    calls: list[int] = []
+    rig.view.set_older_fetcher(lambda: calls.append(1))
+    rig.view.setCurrentIndex(rig.model.index(100, 0))
+    bar = rig.view.verticalScrollBar()
+    assert 0 < bar.value() < bar.maximum(), "row 100 parks mid-range"
+
+    for _ in range(4):
+        _key(rig, Qt.Key.Key_Up)
+    _key(rig, Qt.Key.Key_Down)
+    _settle(rig, lambda: True, timeout_ms=150)
+
+    assert rig.model.rowCount() == 200, "no page from middle navigation"
+    assert not calls, "the gate stayed closed mid-window"
