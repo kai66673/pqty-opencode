@@ -5,7 +5,9 @@ resize → debounced relayout path: on width change the delegate's layout cache
 is dropped and every row is ``dataChanged``-touched with SizeHintRole so the
 view re-queries heights for the new width. Also owns the right-click context
 menu (C19): the action set is composed per hit target - block -> card ->
-empty viewport - reusing the delegate's layout for hit testing.
+empty viewport - reusing the delegate's layout for hit testing. A folded
+turn card (C20) paints head + one synthetic summary line whose entry id is
+the bare card id, so clicks and menus address the card, not a block.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QToolButton,
 )
 
+from .cards import MessageCard
 from .chat_controller import ChatController
 from .chat_delegate import RecursiveCardDelegate
 from .chat_model import iter_blocks
@@ -265,9 +268,11 @@ class ChatListView(QListView):
 
         Collapse/Expand toggle the block itself (one level, the two-stage
         folding default), "Expand all"/"Collapse all" act on the block's
-        subtree, the card scope or the whole session; Copy/Open-file actions
-        follow the block's refs. Inapplicable actions are shown disabled -
-        the menu shape stays stable per element type.
+        subtree, the card scope or the whole session; the "… card" pair folds
+        the WHOLE turn card to head + summary line (C20) and "… all cards"
+        does it for every turn card; Copy/Open-file actions follow the block's
+        refs. Inapplicable actions are shown disabled - the menu shape stays
+        stable per element type.
         """
         ctl = self._controller
         index = self.indexAt(pos)
@@ -276,29 +281,28 @@ class ChatListView(QListView):
             collapsed, expanded = ctl.foldable_flags()
             self._fold_action(menu, "Expand all", collapsed, lambda: ctl.set_collapsed_all(False))
             self._fold_action(menu, "Collapse all", expanded, lambda: ctl.set_collapsed_all(True))
+            cards = ctl.model.cards()
+            self._fold_action(
+                menu,
+                "Expand all cards",
+                any(c.collapsed for c in cards),
+                lambda: ctl.set_all_cards_collapsed(False),
+            )
+            self._fold_action(
+                menu,
+                "Collapse all cards",
+                any(ctl.card_foldable(c) and not c.collapsed for c in cards),
+                lambda: ctl.set_all_cards_collapsed(True),
+            )
             return menu if menu.actions() else None
 
         opt = self.item_option(index)
         hit = self._delegate.hit_test(index, opt, pos)
         card = ctl.model.cards()[index.row()]
-        if hit is None:  # card chrome (padding, header strip): card-wide folding
-            menu = QMenu(self)
-            collapsed, expanded = ctl.foldable_flags(card_id=card.id)
-            self._fold_action(
-                menu,
-                "Expand all in card",
-                collapsed,
-                lambda: ctl.set_collapsed_card(card.id, False),
-            )
-            self._fold_action(
-                menu,
-                "Collapse all in card",
-                expanded,
-                lambda: ctl.set_collapsed_card(card.id, True),
-            )
-            if any(b.text.strip() for _bid, b, _p in iter_blocks(card)):
-                _ = menu.addAction("Copy card", partial(self._copy_card, card.id))
-            return menu if menu.actions() else None
+        if hit is None or "#" not in hit[0]:
+            # card chrome (padding, header strip) - or the folded summary line
+            # itself, whose synthetic entry id is the bare card id (C20)
+            return self._card_menu(card)
 
         bid, _part = hit
         block = ctl.find_block(bid)
@@ -326,6 +330,19 @@ class ChatListView(QListView):
                     sub_e,
                     lambda: ctl.set_collapsed_subtree(bid, True),
                 )
+        if ctl.card_foldable(card):
+            self._fold_action(
+                menu,
+                "Expand card",
+                card.collapsed,
+                lambda: ctl.set_card_collapsed(card.id, False),
+            )
+            self._fold_action(
+                menu,
+                "Collapse card",
+                not card.collapsed,
+                lambda: ctl.set_card_collapsed(card.id, True),
+            )
         if block.text:
             _ = menu.addAction("Copy", partial(QApplication.clipboard().setText, block.text))
         # a file link under the cursor wins over the block's own refs target
@@ -334,6 +351,40 @@ class ChatListView(QListView):
             fpath, line = target
             _ = menu.addAction("Open file", partial(self.fileRequested.emit, fpath, line))
             _ = menu.addAction("Copy path", partial(QApplication.clipboard().setText, fpath))
+        return menu if menu.actions() else None
+
+    def _card_menu(self, card: MessageCard) -> QMenu | None:
+        """Menu addressed to the whole card (chrome click or summary line)."""
+        ctl = self._controller
+        menu = QMenu(self)
+        if ctl.card_foldable(card):
+            self._fold_action(
+                menu,
+                "Expand card",
+                card.collapsed,
+                lambda: ctl.set_card_collapsed(card.id, False),
+            )
+            self._fold_action(
+                menu,
+                "Collapse card",
+                not card.collapsed,
+                lambda: ctl.set_card_collapsed(card.id, True),
+            )
+        collapsed, expanded = ctl.foldable_flags(card_id=card.id)
+        self._fold_action(
+            menu,
+            "Expand all in card",
+            collapsed,
+            lambda: ctl.set_collapsed_card(card.id, False),
+        )
+        self._fold_action(
+            menu,
+            "Collapse all in card",
+            expanded,
+            lambda: ctl.set_collapsed_card(card.id, True),
+        )
+        if any(b.text.strip() for _bid, b, _p in iter_blocks(card)):
+            _ = menu.addAction("Copy card", partial(self._copy_card, card.id))
         return menu if menu.actions() else None
 
     @staticmethod

@@ -222,19 +222,31 @@
       scroll area (голый QListView+QStringListModel, PySide6 6.12) — тесты
       подают QContextMenuEvent в viewport напрямую (цепочка
       DefaultContextMenu viewport → CustomContextMenu view проверена).
-20. **C10: профиль 1000+ карточек:** hit-rate layout-LRU, шторм sizeHint при
+20. **Сворачивание карточки-хода — сделано (C20):** свёрнутая assistant-
+    карточка = head-полоса + одна summary-строка (C17-корзины по всему дереву
+    + excerpt последнего ответа: «6 commands, 1 edit · done»);
+    - дефолт по семейному правилу B7/C17: гигантский ЗАВЕРШЁННЫЙ ход сворачивается сам
+      (>= CARD_FOLD_UNITS=6 листьев TOOL/REASONING), живые/ошибочные — никогда;
+    - user-оверраиды по стабильному card id (отдельный словарь контроллера) —
+      без path-id-дрейфа; клик по summary-строке и меню-пары
+      Expand/Collapse card (блочное/карточное меню) + all-cards (сессионное);
+    - слои orthogonal: внутренний фолд блоков при свёртке карточки не трогается;
+    - замеры реальной сессии: 9/20 ходов авто-свёрнуты, 45678→37964 px;
+      крупнейший ход 11250→61 px; Collapse all cards — 2722 px на всю сессию.
+      Для C10 (п.21) свёрнутая карточка — 2 layout-записи вместо сотен.
+21. **C10: профиль 1000+ карточек:** hit-rate layout-LRU, шторм sizeHint при
     `relayout_now` (touch_all всех строк) — ограничить пересчёт видимыми +/-
     N рядами, остальные отложенно.
-21. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
+22. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
     реконнекта и явный индикатор backoff-повторов.
-22. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
+23. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
     `logging` с уровнями; OPENCODE_QT_DEBUG как настройка формата.
 
 ## E. Дистрибуция и upstream
 
-23. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
+24. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
     «Установка и запуск» в README (`opencode-chat`, флаги).
-24. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
+25. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
     = конец совпадения (документация обещает «cursor holding the range»);
     `QTextLine.cursorToX` принимает позиции в масштабе layout, а не строки;
     `QFontMetrics.elidedText` схлопывает текст и при `width == advance`

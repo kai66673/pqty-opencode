@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from opencode_qt.cards import BlockKind, build_cards, render_cards
+from opencode_qt.cards import CARD_FOLD_UNITS, BlockKind, build_cards, render_cards
 
 
 def _user(mid: str = "msg_u1", text: str = "hello") -> dict[str, Any]:
@@ -574,3 +574,57 @@ def test_tool_output_content_wins_over_string():
     )
     tool = next(b for b in build_cards([msg])[0].blocks if b.kind is BlockKind.TOOL)
     assert "canon" in tool.text and "shadow" not in tool.text
+
+
+# ------------------------------------------------------------- turn fold (C20)
+def test_card_fold_default_for_giant_turn():
+    content: list[dict[str, Any]] = [{"type": "text", "text": "plan first"}]
+    content += [_tool(f"t{i}", "bash", input={"command": f"ls {i}"}) for i in range(6)]
+    content += [{"type": "reasoning", "text": "hmm"}, {"type": "text", "text": "done"}]
+    turn = build_cards([_user(), _assistant(content=content)])[-1]
+    assert turn.role == "assistant" and turn.collapsed, "giant finished turn folds by default"
+    assert "6 commands" in turn.summary and "1 thought" in turn.summary
+    assert turn.summary.endswith("done"), "the LAST answer is the excerpt"
+
+
+def test_card_fold_threshold_and_small_summary():
+    content = [_tool(f"t{i}", "bash") for i in range(CARD_FOLD_UNITS - 1)]
+    content += [{"type": "text", "text": "a short answer"}]
+    turn = build_cards([_assistant(content=content)])[-1]
+    assert not turn.collapsed, "one unit below the threshold stays open"
+    assert turn.summary == "5 commands  ·  a short answer", (
+        "summary is computed for every turn (the menu can fold small ones too)"
+    )
+
+
+def test_card_fold_never_default_for_live_or_errored():
+    live = _assistant(
+        content=[
+            _tool(f"t{i}", "bash", status="running" if i == 0 else "completed") for i in range(6)
+        ]
+    )
+    assert not build_cards([live])[-1].collapsed, "running turn never self-folds"
+    errored = _assistant(
+        content=[
+            _tool("t0", "bash", status="error"),
+            *[_tool(f"t{i}", "bash") for i in range(1, 6)],
+        ]
+    )
+    assert not build_cards([errored])[-1].collapsed, "failed turn never self-folds"
+    unfinished = _assistant(content=[_tool(f"t{i}", "bash") for i in range(6)], finish=None)
+    assert not build_cards([unfinished])[-1].collapsed, "streaming turn never self-folds"
+
+
+def test_card_fold_digest_skips_satellites():
+    # edit: TOOL + DIFF satellite must count as ONE unit; reasoning with no
+    # text counts as a unit but not a thought; subagent subtree is invisible
+    content = [
+        _tool(f"t{i}", "edit", input={"path": f"f{i}.py", "diff": "@@\n-a\n+b"}) for i in range(6)
+    ]
+    turn = build_cards([_assistant(content=content)])[-1]
+    assert turn.collapsed and "6 edits" in turn.summary and "Diff" not in turn.summary
+    units_only = _assistant(
+        content=[_tool(f"t{i}", "bash") for i in range(6)] + [{"type": "reasoning", "text": ""}]
+    )
+    turn = build_cards([units_only])[-1]
+    assert turn.collapsed and turn.summary.split("  ·  ")[0] == "6 commands"

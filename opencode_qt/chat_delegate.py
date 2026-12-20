@@ -549,6 +549,27 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         y = CARD_PAD_TOP
         head_rect = QRect(CARD_PAD_X, y, width - 2 * CARD_PAD_X, small.height() + 2)
         y += head_rect.height() + 4
+        if card.collapsed and card.summary:
+            # C20: the folded turn is ONE synthetic header entry whose id is
+            # the bare card id - it paints exactly like a collapsed ACTIVITY
+            # group (▸ + counts · excerpt) and its click toggles the CARD,
+            # not a block. The card's own blocks keep their inner fold state
+            # for the expand.
+            synth = BlockNode(
+                kind=BlockKind.ACTIVITY,
+                title=card.summary,
+                clickable=True,
+                collapsed=True,
+                status="running" if card.meta.get("streaming") else None,
+            )
+            header = QRect(CARD_PAD_X, y, width - 2 * CARD_PAD_X, fm.height() + 2 * HEADER_PAD)
+            entries.append(_Entry(card.id, synth, header, None, None, None, [], None))
+            y += header.height() + 2
+            height = max(y + CARD_PAD_BOTTOM - BLOCK_GAP, head_rect.height() + 2 * CARD_PAD_TOP)
+            fill = self._card_fill(card, option)
+            return _Layout(
+                card.id, self._head_text(card), head_rect, entries, height, fill, card.role
+            )
         skip_depth: int | None = None
         truncated = False
         for bid, block, path in iter_blocks(card):

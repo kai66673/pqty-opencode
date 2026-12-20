@@ -39,7 +39,14 @@ Topology and terminology (fixed 2026-12-20; the code names are canonical):
 * ``BlockNode.language`` is the mapper's presentation tag for the delegate's
   body paint (``"diff"``, ``"shell"``): tool NAMES never reach the delegate
   (C18) - the mapper decides per family, the delegate branches on kind+tag
-  and shares one layout for everything.
+  and shares one layout for everything;
+* L1 fold (C20): an assistant card carries a one-line ``summary`` (the C17
+  baskets over the whole turn + the last answer excerpt) and a mapper fold
+  DEFAULT on ``card.collapsed``; the GUI folds the card to head+summary and
+  keeps user toggles keyed by the STABLE card id (``ChatController``), so a
+  card-level fold survives every mapper rebuild (path-id churn cannot touch
+  it). The card's own blocks are untouched: expanding restores every inner
+  fold exactly as it was.
 """
 
 from __future__ import annotations
@@ -118,6 +125,11 @@ class MessageCard:
     meta: dict[str, Any] = field(default_factory=dict)
     # ids of the underlying messages (assistant turns merge several)
     message_ids: list[str] = field(default_factory=list)
+    # whole-turn fold (C20): one-line digest (C17 baskets + last answer
+    # excerpt) shown when the card is collapsed, and the mapper's fold
+    # PREFERENCE - the controller layers user overrides on top, keyed by id
+    summary: str = ""
+    collapsed: bool = False
 
     def plain(self) -> dict[str, Any]:
         return {
@@ -125,6 +137,8 @@ class MessageCard:
             "role": self.role,
             "meta": self.meta,
             "message_ids": self.message_ids,
+            "summary": self.summary,
+            "collapsed": self.collapsed,
             "blocks": [b.plain() for b in self.blocks],
         }
 
@@ -177,6 +191,7 @@ def build_cards(
     for card in cards:
         if card.role == "assistant":
             card.blocks = _group_activity_runs(card.blocks)
+            _fold_summary(card)
     return cards
 
 
@@ -359,6 +374,14 @@ def _group_activity_runs(blocks: list[BlockNode]) -> list[BlockNode]:
     return out
 
 
+def _bucket_label(counts: dict[str, int]) -> str:
+    return ", ".join(
+        f"{n} {bucket}{'' if n == 1 else 's' if bucket != 'search' else 'es'}"
+        for bucket, n in counts.items()
+        if n > 0
+    )
+
+
 def _activity_block(run: list[BlockNode]) -> BlockNode:
     """One collapsed summary for a finished run; expanded while any child is
     running or errored (B7 rule: live/failing work stays visible). Counts
@@ -387,11 +410,7 @@ def _activity_block(run: list[BlockNode]) -> BlockNode:
             errored += 1
         else:
             counts[_activity_bucket(name)] += 1
-    label = ", ".join(
-        f"{n} {bucket}{'' if n == 1 else 's' if bucket != 'search' else 'es'}"
-        for bucket, n in counts.items()
-        if n > 0
-    )
+    label = _bucket_label(counts)
     if not label and running:
         label = f"Running {busy_noun}…" if busy_noun else "Thinking…"
     if not label:
@@ -405,6 +424,87 @@ def _activity_block(run: list[BlockNode]) -> BlockNode:
         clickable=True,
         children=list(run),
         refs={"group": "activity"},
+    )
+
+
+#: Whole-turn fold (C20, ROADMAP): an assistant turn carrying at least this
+#: many TOOL/REASONING leaves gets ``card.collapsed = True`` by default - the
+#: GUI paints just the head strip + the one-line summary. Family rule, same
+#: as B7/C17: giants self-fold when FINISHED, live or errored turns never
+#: fold themselves (a user fold of a running card is still honored).
+CARD_FOLD_UNITS = 6
+#: the last answer excerpt in the summary is capped here
+EXCERPT_CHARS = 90
+
+
+def _excerpt(text: str) -> str:
+    for line in text.splitlines():
+        s = " ".join(line.split())
+        if s:
+            return s if len(s) <= EXCERPT_CHARS else s[: EXCERPT_CHARS - 1].rstrip() + "…"
+    return ""
+
+
+def _card_digest(blocks: list[BlockNode]) -> tuple[dict[str, int], int, int, int, str, str]:
+    """Flatten a card tree for the turn summary: basket counts, TOOL/REASONING
+    leaf units, running/errored leaves, first busy tool name, and the excerpt
+    of the LAST main-thread TEXT answer. SUBAGENT subtrees stay invisible (the
+    parent's ``task`` tool already counts as the "agent" bucket)."""
+    counts: dict[str, int] = dict.fromkeys(_ACTIVITY_BUCKETS, 0)
+    units = running = errored = 0
+    busy_noun = excerpt = ""
+    stack: list[BlockNode] = list(reversed(blocks))
+    while stack:
+        block = stack.pop()
+        if block.kind in (BlockKind.SUBAGENT, BlockKind.DIFF, BlockKind.NOTICE):
+            continue  # satellites/notes contribute nothing to the digest
+        stack.extend(reversed(block.children))  # ACTIVITY: count the run's leaves
+        if block.kind is BlockKind.TEXT and block.text.strip():
+            ex = _excerpt(block.text)
+            if ex:
+                excerpt = ex
+            continue
+        live = (block.status or "") in ("running", "streaming")
+        if block.kind is BlockKind.REASONING:
+            units += 1
+            if live:
+                running += 1
+            elif (block.status or "") == "error":
+                errored += 1
+            elif block.text:
+                counts["thought"] += 1
+        elif block.kind is BlockKind.TOOL:
+            units += 1
+            if live:
+                running += 1
+                if not busy_noun:
+                    name = str(block.refs.get("tool_name") or "")
+                    busy_noun = "command" if name in _COMMAND_TOOLS else (name or "tool")
+            elif (block.status or "") == "error":
+                errored += 1
+            else:
+                counts[_activity_bucket(str(block.refs.get("tool_name") or "tool"))] += 1
+    return counts, units, running, errored, busy_noun, excerpt
+
+
+def _fold_summary(card: MessageCard) -> None:
+    """Compute the one-line turn digest and the mapper's fold preference.
+    Presentation content only - the effective collapse is the controller's."""
+    counts, units, running, errored, busy_noun, excerpt = _card_digest(card.blocks)
+    label = _bucket_label(counts)
+    if not label:
+        label = (
+            f"Running {busy_noun}…"
+            if running and busy_noun
+            else ("Thinking…" if running else "no content")
+        )
+    card.summary = f"{label}  ·  {excerpt}" if excerpt else label
+    card.collapsed = bool(
+        units >= CARD_FOLD_UNITS
+        and not running
+        and not errored
+        and not card.meta.get("streaming")
+        and not card.meta.get("error")
     )
 
 

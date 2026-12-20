@@ -13,7 +13,10 @@ Bridges ``OpenCodeSessionStore`` -> ``CardListModel``:
   tail / in-place row replacements; only session switches (or mid-list
   divergence) do a full reset, so scroll position survives streaming;
 * debounces store notifications (~70 ms) so SSE delta storms cause one
-  rebuild, not hundreds.
+  rebuild, not hundreds;
+* card-level fold (C20): the mapper's default for giant finished turns plus
+  user toggles keyed by the STABLE card id - a separate override dict that
+  cannot drift the way block path-ids do.
 
 The delegate talks back through :meth:`toggle_collapse` (single header click)
 and the view drives the context-menu batch operations (:meth:`set_collapsed_subtree`,
@@ -40,7 +43,7 @@ def card_revision(card: MessageCard) -> int:
     bits, not full text (trade-off agreed in PLAN.md - equal-length in-place
     text edits resurface at the next mapper change).
     """
-    acc: list[Any] = [card.id, card.role, len(card.message_ids)]
+    acc: list[Any] = [card.id, card.role, len(card.message_ids), card.collapsed]
     for _bid, block, _path in iter_blocks(card):
         acc.append(
             (
@@ -77,6 +80,12 @@ class ChatController(QObject):
         #: (Shared, mutable child-card objects from the store cache are reset
         #: from the pristine mapper block, so defaults must stay recoverable.)
         self._block_defaults: dict[str, bool] = {}
+        #: whole-card fold (C20): STABLE card id -> user toggle; the mapper
+        #: only supplies the default for giant finished turns. Card ids never
+        #: shift mid-stream (C16 turn cards), so unlike block path-ids these
+        #: overrides cannot drift when the card grows.
+        self._card_overrides: dict[str, bool] = {}
+        self._card_defaults: dict[str, bool] = {}
         #: child sessions feeding SUBAGENT blocks (their events also refresh)
         self._child_sids: set[str] = set()
         self._dirty: bool = False
@@ -148,6 +157,7 @@ class ChatController(QObject):
         assert self._session_id is not None
         cards = self._store.build_cards(self._session_id, include_children=True)
         self._apply_overrides(cards)
+        self._apply_card_folds(cards)
         self._child_sids = self._collect_child_sids(cards)
         return cards
 
@@ -175,6 +185,22 @@ class ChatController(QObject):
                     self._block_defaults[bid] = mapper_pref
                     _ = self._overrides.pop(bid, None)
                 block.collapsed = self._overrides.get(bid, mapper_pref)
+
+    def _apply_card_folds(self, cards: list[MessageCard]) -> None:
+        """Card-level fold (C20): same pristine-default dance as blocks -
+        the mapper re-asserts its preference when it changes its mind (a
+        finished giant turn), a user toggle wins while that preference holds.
+        Card ids are stable, so no path-id drift by construction."""
+        for card in cards:
+            if card.role != "assistant":
+                card.collapsed = False  # fold affordance is a turn-card thing
+                continue
+            mapper_pref = card.collapsed
+            known = self._card_defaults.get(card.id)
+            if known is None or known != mapper_pref:
+                self._card_defaults[card.id] = mapper_pref
+                _ = self._card_overrides.pop(card.id, None)
+            card.collapsed = self._card_overrides.get(card.id, mapper_pref)
 
     def _flush(self) -> None:
         if not self._dirty or not self._session_id:
@@ -219,10 +245,43 @@ class ChatController(QObject):
 
     # -- delegate callbacks -----------------------------------------------------
     def toggle_collapse(self, block_id: str) -> None:
+        if "#" not in block_id:
+            # the collapsed-card summary line addresses the CARD (C20): its
+            # layout-entry id is the bare card id (block ids always carry '#')
+            self.toggle_card_collapse(block_id)
+            return
         block = self.find_block(block_id)
         if block is None or not block.clickable:
             return
         self._overrides[block_id] = not block.collapsed
+        self.schedule(immediate=True)
+
+    # -- card-level fold (C20) ----------------------------------------------------
+    def find_card(self, card_id: str) -> MessageCard | None:
+        return next((c for c in self.model.cards() if c.id == card_id), None)
+
+    @staticmethod
+    def card_foldable(card: MessageCard) -> bool:
+        return card.role == "assistant" and bool(card.blocks)
+
+    def toggle_card_collapse(self, card_id: str) -> None:
+        card = self.find_card(card_id)
+        if card is None or not self.card_foldable(card):
+            return
+        self._card_overrides[card_id] = not card.collapsed
+        self.schedule(immediate=True)
+
+    def set_card_collapsed(self, card_id: str, collapsed: bool) -> None:
+        card = self.find_card(card_id)
+        if card is None or not self.card_foldable(card):
+            return
+        self._card_overrides[card_id] = collapsed
+        self.schedule(immediate=True)
+
+    def set_all_cards_collapsed(self, collapsed: bool) -> None:
+        for card in self.model.cards():
+            if self.card_foldable(card):
+                self._card_overrides[card.id] = collapsed
         self.schedule(immediate=True)
 
     def set_collapsed(self, block_id: str, collapsed: bool) -> None:

@@ -72,6 +72,8 @@ class Rig:
 
     def row_of_block(self, block_id: str) -> int:
         for card in self.model.cards():
+            if card.id == block_id:  # collapsed-card summary entry id (C20)
+                return self.model.row_of(card.id)
             for bid, _block, _path in iter_blocks(card):
                 if bid == block_id:
                     return self.model.row_of(card.id)
@@ -1658,7 +1660,13 @@ def test_context_menu_block_header_toggle(qapp: QApplication) -> None:
     rig = Rig(qapp)
     menu = rig.view._menu_at(_pos_of(rig, "msg_a1#2"))  # B7-folded bash tool
     assert menu is not None
-    assert _menu_map(menu) == {"Expand": True, "Collapse": False, "Copy": True}
+    assert _menu_map(menu) == {
+        "Expand": True,
+        "Collapse": False,
+        "Expand card": False,
+        "Collapse card": True,
+        "Copy": True,
+    }
     _menu_action(menu, "Expand").trigger()
     rig.controller.sync_now()
     _opt, entry = rig.entry("msg_a1#2")
@@ -1699,6 +1707,8 @@ def test_context_menu_card_scope(qapp: QApplication) -> None:
     menu = rig.view._menu_at(pos)
     assert menu is not None
     assert _menu_map(menu) == {
+        "Expand card": False,
+        "Collapse card": True,
         "Expand all in card": True,
         "Collapse all in card": False,
         "Copy card": True,
@@ -1721,7 +1731,12 @@ def test_context_menu_session_scope(qapp: QApplication) -> None:
 
     menu = rig.view._menu_at(below_cards())  # empty viewport under the cards
     assert menu is not None
-    assert _menu_map(menu) == {"Expand all": True, "Collapse all": False}
+    assert _menu_map(menu) == {
+        "Expand all": True,
+        "Collapse all": False,
+        "Expand all cards": False,
+        "Collapse all cards": True,
+    }
     _menu_action(menu, "Expand all").trigger()
     rig.controller.sync_now()
     _opt, child = rig.entry("msg_a1#1/0")
@@ -1729,7 +1744,12 @@ def test_context_menu_session_scope(qapp: QApplication) -> None:
     # now everything is expanded: the menu inverts availability
     flipped = rig.view._menu_at(below_cards())
     assert flipped is not None
-    assert _menu_map(flipped) == {"Expand all": False, "Collapse all": True}
+    assert _menu_map(flipped) == {
+        "Expand all": False,
+        "Collapse all": True,
+        "Expand all cards": False,
+        "Collapse all cards": True,
+    }
 
 
 def test_context_menu_copy_and_open_file(qapp: QApplication) -> None:
@@ -1801,6 +1821,143 @@ def test_context_menu_event_opens_block_menu(qapp: QApplication) -> None:
     )
     assert handled is True
     assert len(shown) == 1, "customContextMenuRequested must fire on right release"
-    assert _menu_map(shown[0]) == {"Expand": True, "Collapse": False, "Copy": True}
+    assert _menu_map(shown[0]) == {
+        "Expand": True,
+        "Collapse": False,
+        "Expand card": False,
+        "Collapse card": True,
+        "Copy": True,
+    }
     block = rig.controller.find_block("msg_a1#2")
     assert block is not None and block.collapsed is True, "the menu opens without toggling"
+
+
+# ------------------------------------------------------------- card fold (C20)
+GIANT_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+    {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 20},
+        "content": [
+            {"type": "text", "text": "plan"},
+            *[
+                {
+                    "type": "tool",
+                    "id": f"t{i}",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": f"ls {i}"},
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                }
+                for i in range(6)
+            ],
+            {"type": "text", "text": "final wrap"},
+        ],
+    },
+]
+
+
+def _row_layout(rig: Rig, row: int):
+    opt = rig.option_for(row)
+    lay = rig.view.delegate.layout_for(rig.model.index(row), opt)
+    assert lay is not None
+    return lay
+
+
+def test_card_fold_default_collapses_giant_turn(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=GIANT_HISTORY)
+    card = rig.model.cards()[1]
+    assert card.id == "msg_a1" and card.collapsed, "giant finished turn folds by default"
+    lay = _row_layout(rig, 1)
+    assert [e.block_id for e in lay.entries] == ["msg_a1"], "one synthetic summary line"
+    assert "6 commands" in lay.entries[0].block.title
+    folded_h = lay.height
+    rig.controller.set_card_collapsed("msg_a1", False)
+    expanded = _row_layout(rig, 1)
+    # (the real space win is measured on the real session, see ROADMAP C20;
+    # here the inner blocks are themselves B7/C17-folded, so the card unfold
+    # only reveals headers)
+    assert expanded.height > folded_h + 20, "the folded card is strictly shorter"
+    assert len(expanded.entries) > 1
+    assert any(lo <= 1 <= hi for lo, hi in rig.changed), "the fold bit rides the revision"
+
+
+def test_card_fold_summary_click_toggles(qapp: QApplication) -> None:
+    """The summary line addresses the CARD: its entry id is the bare card id
+    (no '#'), routed to the card override by ChatController.toggle_collapse."""
+    rig = Rig(qapp, history=GIANT_HISTORY)
+    assert rig.click("msg_a1", "header") is True
+    assert rig.model.cards()[1].collapsed is False, "clicking the line expands the turn"
+    assert len(_row_layout(rig, 1).entries) > 1
+
+
+def test_card_fold_user_state_survives_mapper_rebuilds(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=GIANT_HISTORY)
+    rig.controller.set_card_collapsed("msg_a1", False)
+    for _ in range(3):
+        rig.controller.schedule(immediate=True)  # the mapper keeps re-folding
+    assert rig.model.cards()[1].collapsed is False, "user override beats the default"
+    # the other direction: a user FOLD of a small turn also survives
+    rig2 = Rig(qapp, history=ACTIVITY_HISTORY)
+    rig2.controller.set_card_collapsed("msg_a1", True)
+    rig2.controller.schedule(immediate=True)
+    assert rig2.model.cards()[1].collapsed is True
+
+
+def test_card_fold_keeps_inner_block_fold_state(qapp: QApplication) -> None:
+    """Card fold and block fold are orthogonal layers: folding the turn hides
+    the entries but not their state; unfolding restores every inner toggle."""
+    rig = Rig(qapp, history=GIANT_HISTORY)
+    rig.controller.set_card_collapsed("msg_a1", False)
+    rig.controller.toggle_collapse("msg_a1#1")  # open the C17 group
+    rig.controller.set_card_collapsed("msg_a1", True)
+    assert _row_layout(rig, 1).entries[0].block_id == "msg_a1"
+    rig.controller.set_card_collapsed("msg_a1", False)
+    ids = [e.block_id for e in _row_layout(rig, 1).entries]
+    assert "msg_a1#1" in ids and "msg_a1#1/0" in ids, "inner expansion was restored"
+
+
+def test_card_fold_menu_pair_on_collapsed_card(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=GIANT_HISTORY)
+    opt = rig.option_for(1)
+    pos = opt.rect.topLeft() + QPoint(2, 2)  # collapsed chrome
+    menu = rig.view._menu_at(pos)
+    assert menu is not None
+    m = _menu_map(menu)
+    assert m["Expand card"] and not m["Collapse card"]
+    _menu_action(menu, "Expand card").trigger()
+    again = rig.view._menu_at(pos)
+    assert again is not None
+    m2 = _menu_map(again)
+    assert m2["Collapse card"] and not m2["Expand card"]
+    _menu_action(again, "Collapse card").trigger()
+    assert rig.model.cards()[1].collapsed, "the menu pair re-folded the turn"
+
+
+def test_session_fold_all_cards_menu(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=ACTIVITY_HISTORY)
+
+    def below_cards() -> QPoint:
+        last = rig.model.index(rig.model.rowCount() - 1)
+        return QPoint(20, rig.view.visualRect(last).bottom() + 4)
+
+    menu = rig.view._menu_at(below_cards())
+    assert menu is not None
+    _menu_action(menu, "Collapse all cards").trigger()
+    for card in rig.model.cards():
+        if card.role == "assistant":
+            assert card.collapsed
+        else:
+            assert not card.collapsed, "only turn cards fold"
+    assert [e.block_id for e in _row_layout(rig, 1).entries] == ["msg_a1"]
+    again = rig.view._menu_at(below_cards())
+    assert again is not None
+    assert _menu_map(again)["Expand all cards"], "availability flipped after folding"
+    _menu_action(again, "Expand all cards").trigger()
+    assert all(not c.collapsed for c in rig.model.cards())
