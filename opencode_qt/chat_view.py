@@ -3,27 +3,34 @@
 Wires ``ChatController.model`` + ``RecursiveCardDelegate`` and provides the
 resize → debounced relayout path: on width change the delegate's layout cache
 is dropped and every row is ``dataChanged``-touched with SizeHintRole so the
-view re-queries heights for the new width.
+view re-queries heights for the new width. Also owns the right-click context
+menu (C19): the action set is composed per hit target - block -> card ->
+empty viewport - reusing the delegate's layout for hit testing.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from PySide6.QtCore import QEvent, QModelIndex, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QListView,
+    QMenu,
     QStyleOptionViewItem,
     QToolButton,
 )
 
 from .chat_controller import ChatController
 from .chat_delegate import RecursiveCardDelegate
+from .chat_model import iter_blocks
 
 RELAYOUT_DEBOUNCE_MS = 120
 STICKY_SLACK_PX = 40
@@ -59,6 +66,9 @@ class ChatListView(QListView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setSpacing(6)
         self.setMouseTracking(True)
+        # C19: the action set depends on the element under the cursor
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        _ = self.customContextMenuRequested.connect(self._on_context_menu)
 
         self._relayout_timer: QTimer = QTimer(self)
         self._relayout_timer.setSingleShot(True)
@@ -235,6 +245,112 @@ class ChatListView(QListView):
         if obj is self.viewport() and event.type() == QEvent.Type.MouseButtonPress:
             self._set_pinned(False)
         return super().eventFilter(obj, event)
+
+    # -- context menu (C19) --------------------------------------------------------
+    def _on_context_menu(self, pos: QPoint) -> None:
+        """Pop up the element-dependent menu (no-op when nothing applies)."""
+        menu = self._menu_at(pos)
+        if menu is None:
+            return
+        self._show_menu(menu, self.viewport().mapToGlobal(pos))
+
+    def _show_menu(self, menu: QMenu, global_pos: QPoint) -> None:
+        """Modal popup seam - kept separate so tests can grab the composed
+        menu without running a nested event loop."""
+        _ = menu.exec(global_pos)
+        menu.deleteLater()
+
+    def _menu_at(self, pos: QPoint) -> QMenu | None:
+        """Compose the menu by hit target: block -> card -> empty viewport.
+
+        Collapse/Expand toggle the block itself (one level, the two-stage
+        folding default), "Expand all"/"Collapse all" act on the block's
+        subtree, the card scope or the whole session; Copy/Open-file actions
+        follow the block's refs. Inapplicable actions are shown disabled -
+        the menu shape stays stable per element type.
+        """
+        ctl = self._controller
+        index = self.indexAt(pos)
+        if not index.isValid():  # empty viewport: session-wide folding
+            menu = QMenu(self)
+            collapsed, expanded = ctl.foldable_flags()
+            self._fold_action(menu, "Expand all", collapsed, lambda: ctl.set_collapsed_all(False))
+            self._fold_action(menu, "Collapse all", expanded, lambda: ctl.set_collapsed_all(True))
+            return menu if menu.actions() else None
+
+        opt = self.item_option(index)
+        hit = self._delegate.hit_test(index, opt, pos)
+        card = ctl.model.cards()[index.row()]
+        if hit is None:  # card chrome (padding, header strip): card-wide folding
+            menu = QMenu(self)
+            collapsed, expanded = ctl.foldable_flags(card_id=card.id)
+            self._fold_action(
+                menu,
+                "Expand all in card",
+                collapsed,
+                lambda: ctl.set_collapsed_card(card.id, False),
+            )
+            self._fold_action(
+                menu,
+                "Collapse all in card",
+                expanded,
+                lambda: ctl.set_collapsed_card(card.id, True),
+            )
+            if any(b.text.strip() for _bid, b, _p in iter_blocks(card)):
+                _ = menu.addAction("Copy card", partial(self._copy_card, card.id))
+            return menu if menu.actions() else None
+
+        bid, _part = hit
+        block = ctl.find_block(bid)
+        if block is None:
+            return None
+        menu = QMenu(self)
+        if block.clickable and (block.text or block.children):
+            self._fold_action(
+                menu, "Expand", block.collapsed, lambda: ctl.set_collapsed(bid, False)
+            )
+            self._fold_action(
+                menu, "Collapse", not block.collapsed, lambda: ctl.set_collapsed(bid, True)
+            )
+            if block.children:
+                sub_c, sub_e = ctl.foldable_flags(subtree_id=bid)
+                self._fold_action(
+                    menu,
+                    "Expand all",
+                    sub_c,
+                    lambda: ctl.set_collapsed_subtree(bid, False),
+                )
+                self._fold_action(
+                    menu,
+                    "Collapse all",
+                    sub_e,
+                    lambda: ctl.set_collapsed_subtree(bid, True),
+                )
+        if block.text:
+            _ = menu.addAction("Copy", partial(QApplication.clipboard().setText, block.text))
+        # a file link under the cursor wins over the block's own refs target
+        target = self._delegate.link_target(index, opt, pos) or self._delegate.file_target(block)
+        if target is not None:
+            fpath, line = target
+            _ = menu.addAction("Open file", partial(self.fileRequested.emit, fpath, line))
+            _ = menu.addAction("Copy path", partial(QApplication.clipboard().setText, fpath))
+        return menu if menu.actions() else None
+
+    @staticmethod
+    def _fold_action(menu: QMenu, text: str, enabled: bool, slot: Callable[[], None]) -> None:
+        act = menu.addAction(text)
+        act.setEnabled(enabled)
+        _ = act.triggered.connect(slot)
+
+    def _copy_card(self, card_id: str) -> None:
+        parts = [
+            b.text.strip()
+            for card in self._controller.model.cards()
+            if card.id == card_id
+            for _bid, b, _p in iter_blocks(card)
+            if b.text.strip()
+        ]
+        QApplication.clipboard().setText("\n\n".join(parts))
 
     # -- diagnostics (OPENCODE_QT_DEBUG=1) ------------------------------------------
     def _audit_rects(self) -> None:

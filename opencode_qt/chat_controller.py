@@ -15,7 +15,9 @@ Bridges ``OpenCodeSessionStore`` -> ``CardListModel``:
 * debounces store notifications (~70 ms) so SSE delta storms cause one
   rebuild, not hundreds.
 
-The delegate talks back exclusively through :meth:`toggle_collapse`.
+The delegate talks back through :meth:`toggle_collapse` (single header click)
+and the view drives the context-menu batch operations (:meth:`set_collapsed_subtree`,
+:meth:`set_collapsed_card`, :meth:`set_collapsed_all`, :meth:`foldable_flags`).
 """
 
 from __future__ import annotations
@@ -226,6 +228,67 @@ class ChatController(QObject):
     def set_collapsed(self, block_id: str, collapsed: bool) -> None:
         self._overrides[block_id] = collapsed
         self.schedule(immediate=True)
+
+    # -- batch collapse operations (context menu, C19) ---------------------------
+    @staticmethod
+    def _foldable(block: BlockNode) -> bool:
+        """A block the user can meaningfully expand/collapse at all."""
+        return block.clickable and bool(block.text or block.children)
+
+    def set_collapsed_subtree(self, block_id: str, collapsed: bool) -> None:
+        """One gesture for a whole block subtree ("Expand all inside").
+        The two-stage folding (C17 group -> B7 tool fold) is the readable
+        default; this is the explicit escape hatch out of it."""
+        card = self._card_of(block_id)
+        if card is None:
+            return
+        for bid, block, _path in iter_blocks(card):
+            if (bid == block_id or bid.startswith(f"{block_id}/")) and self._foldable(block):
+                self._overrides[bid] = collapsed
+        self.schedule(immediate=True)
+
+    def set_collapsed_card(self, card_id: str, collapsed: bool) -> None:
+        for card in self.model.cards():
+            if card.id != card_id:
+                continue
+            for bid, block, _path in iter_blocks(card):
+                if self._foldable(block):
+                    self._overrides[bid] = collapsed
+        self.schedule(immediate=True)
+
+    def set_collapsed_all(self, collapsed: bool) -> None:
+        for card in self.model.cards():
+            for bid, block, _path in iter_blocks(card):
+                if self._foldable(block):
+                    self._overrides[bid] = collapsed
+        self.schedule(immediate=True)
+
+    def foldable_flags(
+        self, *, card_id: str | None = None, subtree_id: str | None = None
+    ) -> tuple[bool, bool]:
+        """(has_collapsed, has_expanded) among the foldable blocks of a scope
+        (whole session / one card / one subtree) - drives menu enabling."""
+        any_collapsed = any_expanded = False
+        for card in self.model.cards():
+            if card_id is not None and card.id != card_id:
+                continue
+            for bid, block, _path in iter_blocks(card):
+                if (
+                    subtree_id is not None
+                    and bid != subtree_id
+                    and not bid.startswith(f"{subtree_id}/")
+                ):
+                    continue
+                if self._foldable(block):
+                    if block.collapsed:
+                        any_collapsed = True
+                    else:
+                        any_expanded = True
+        return any_collapsed, any_expanded
+
+    def _card_of(self, block_id: str) -> MessageCard | None:
+        card_id = block_id.split("#", 1)[0]
+        return next((c for c in self.model.cards() if c.id == card_id), None)
 
     def find_block(self, block_id: str) -> BlockNode | None:
         for card in self.model.cards():

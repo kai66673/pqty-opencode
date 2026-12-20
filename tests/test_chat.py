@@ -11,9 +11,9 @@ from typing import Any
 import pytest
 from fakes import CHILD_HISTORY, CHILD_SESSION, FakeClient, ev
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
-from PySide6.QtGui import QKeyEvent, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QContextMenuEvent, QKeyEvent, QMouseEvent, QPainter, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from opencode_qt import (
     BlockKind,
@@ -1593,3 +1593,171 @@ def test_no_stray_angle_bracket_in_highlighted_text() -> None:
     doc2 = QTextDocument()
     doc2.setHtml(markdown_to_qthtml("```python\nx = 1\n```", True))
     assert doc2.toPlainText().strip() == "x = 1"
+
+
+# ----------------------------------------------------------- context menu (C19)
+def _menu_map(menu: QMenu) -> dict[str, bool]:
+    return {a.text(): a.isEnabled() for a in menu.actions()}
+
+
+def _menu_action(menu: QMenu, text: str):
+    return next(a for a in menu.actions() if a.text() == text)
+
+
+def _pos_of(rig: Rig, block_id: str, part: str = "header") -> QPoint:
+    opt, entry = rig.entry(block_id)
+    rect = entry.body_rect if part == "body" else entry.header
+    assert rect is not None
+    return opt.rect.topLeft() + rect.center()
+
+
+def test_context_menu_block_header_toggle(qapp: QApplication) -> None:
+    rig = Rig(qapp)
+    menu = rig.view._menu_at(_pos_of(rig, "msg_a1#2"))  # B7-folded bash tool
+    assert menu is not None
+    assert _menu_map(menu) == {"Expand": True, "Collapse": False, "Copy": True}
+    _menu_action(menu, "Expand").trigger()
+    rig.controller.sync_now()
+    _opt, entry = rig.entry("msg_a1#2")
+    assert entry.body_rect is not None, "Expand opened the body"
+    again = rig.view._menu_at(_pos_of(rig, "msg_a1#2"))
+    assert again is not None
+    assert _menu_map(again)["Collapse"] is True and _menu_map(again)["Expand"] is False
+
+
+def test_context_menu_group_single_vs_subtree(qapp: QApplication) -> None:
+    """Expand = one level (children stay B7-folded); Expand all = subtree."""
+    rig = Rig(qapp, history=ACTIVITY_HISTORY)
+    menu = rig.view._menu_at(_pos_of(rig, "msg_a1#1"))  # collapsed ACTIVITY
+    assert menu is not None
+    first = _menu_map(menu)
+    assert first["Expand"] and not first["Collapse"] and first["Expand all"]
+    assert "Copy" not in first, "a group has no body of its own"
+
+    _menu_action(menu, "Expand").trigger()
+    rig.controller.sync_now()
+    assert "msg_a1#1/0" in _entry_ids(rig), "one level opened"
+    _opt, child = rig.entry("msg_a1#1/0")
+    assert child.body_rect is None, "two-stage folding: B7 tool fold intact"
+
+    deeper = rig.view._menu_at(_pos_of(rig, "msg_a1#1"))
+    assert deeper is not None and _menu_map(deeper)["Expand all"]
+    _menu_action(deeper, "Expand all").trigger()
+    rig.controller.sync_now()
+    _opt, child = rig.entry("msg_a1#1/0")
+    assert child.body_rect is not None, "subtree escape hatch opens everything inside"
+
+
+def test_context_menu_card_scope(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=ACTIVITY_HISTORY)
+    opt = rig.option_for(1)
+    pos = opt.rect.topLeft() + QPoint(2, 2)  # card chrome, no block under cursor
+    assert rig.view.delegate.hit_test(rig.model.index(1), opt, pos) is None
+    menu = rig.view._menu_at(pos)
+    assert menu is not None
+    assert _menu_map(menu) == {
+        "Expand all in card": True,
+        "Collapse all in card": False,
+        "Copy card": True,
+    }
+    _menu_action(menu, "Expand all in card").trigger()
+    rig.controller.sync_now()
+    _opt, child = rig.entry("msg_a1#1/0")
+    assert child.body_rect is not None, "everything foldable in THIS card opened"
+    # the other card is untouched: its TEXT block was never foldable
+    assert not any(b.clickable for c in rig.model.cards() if c.id == "msg_u1" for b in c.blocks)
+
+
+def test_context_menu_session_scope(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=ACTIVITY_HISTORY)
+
+    def below_cards() -> QPoint:
+        # recompute: expanding makes rows grow, old positions fall INSIDE them
+        last = rig.model.index(rig.model.rowCount() - 1)
+        return QPoint(20, rig.view.visualRect(last).bottom() + 4)
+
+    menu = rig.view._menu_at(below_cards())  # empty viewport under the cards
+    assert menu is not None
+    assert _menu_map(menu) == {"Expand all": True, "Collapse all": False}
+    _menu_action(menu, "Expand all").trigger()
+    rig.controller.sync_now()
+    _opt, child = rig.entry("msg_a1#1/0")
+    assert child.body_rect is not None
+    # now everything is expanded: the menu inverts availability
+    flipped = rig.view._menu_at(below_cards())
+    assert flipped is not None
+    assert _menu_map(flipped) == {"Expand all": False, "Collapse all": True}
+
+
+def test_context_menu_copy_and_open_file(qapp: QApplication) -> None:
+    hist: list[dict[str, Any]] = [
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 20},
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "t1",
+                    "name": "edit",
+                    "state": {
+                        "status": "completed",
+                        "input": {"path": "/x/a.py", "diff": "--- a\n+++ b\n+x"},
+                        "content": [{"type": "text", "text": "Edited a.py"}],
+                        "metadata": {},
+                    },
+                }
+            ],
+        }
+    ]
+    rig = Rig(qapp, history=hist)
+    seen: list[tuple[str, int]] = []
+    _ = rig.view.fileRequested.connect(lambda p, ln: seen.append((p, ln)))
+    menu = rig.view._menu_at(_pos_of(rig, "msg_a1#1"))  # the TOOL header (Diff is #0)
+    assert menu is not None
+    m = _menu_map(menu)
+    assert m["Expand"] and m["Copy"] and m["Open file"] and m["Copy path"]
+    _menu_action(menu, "Open file").trigger()
+    assert seen == [("/x/a.py", 0)], "same resolution path as a header-path click"
+    block = rig.controller.find_block("msg_a1#1")
+    assert block is not None
+    _menu_action(menu, "Copy").trigger()
+    assert QApplication.clipboard().text() == block.text
+    _menu_action(menu, "Copy path").trigger()
+    assert QApplication.clipboard().text() == "/x/a.py"
+
+
+def test_context_menu_right_press_consumed_without_action(qapp: QApplication) -> None:
+    """The RIGHT press is consumed exactly like the left one (QListView must
+    not change the current index / re-anchor rows taller than the viewport),
+    but performs NO action - the menu itself arrives as a ContextMenu event."""
+    rig = Rig(qapp)
+    pos = _pos_of(rig, "msg_a1#2")
+    opt = rig.option_for(1)
+    event = _mouse(QEvent.Type.MouseButtonPress, pos, Qt.MouseButton.RightButton)
+    assert rig.view.delegate.editorEvent(event, rig.model, opt, rig.model.index(1)) is True
+    block = rig.controller.find_block("msg_a1#2")
+    assert block is not None and block.collapsed is True, "right press must not toggle"
+    assert rig.view.delegate.hit_test(rig.model.index(1), opt, pos) == ("msg_a1#2", "header")
+
+
+def test_context_menu_event_opens_block_menu(qapp: QApplication) -> None:
+    """Qt synthesizes the ContextMenu event on right release: it enters the
+    viewport (DefaultContextMenu policy), propagates up to the view
+    (CustomContextMenu) and fires customContextMenuRequested -> the block
+    menu is composed for the element under the cursor. QTest window-level
+    delivery segfaults ANY offscreen scroll area (PySide6 6.12), so the
+    event is delivered via sendEvent instead of synthetic mouse input."""
+    rig = Rig(qapp)
+    shown: list[QMenu] = []
+    rig.view._show_menu = lambda menu, global_pos: shown.append(menu)  # popup seam
+    pos = _pos_of(rig, "msg_a1#2")
+    handled = QApplication.sendEvent(
+        rig.view.viewport(), QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos, pos)
+    )
+    assert handled is True
+    assert len(shown) == 1, "customContextMenuRequested must fire on right release"
+    assert _menu_map(shown[0]) == {"Expand": True, "Collapse": False, "Copy": True}
+    block = rig.controller.find_block("msg_a1#2")
+    assert block is not None and block.collapsed is True, "the menu opens without toggling"

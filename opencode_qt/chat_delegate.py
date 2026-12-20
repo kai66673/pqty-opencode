@@ -1113,10 +1113,21 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         if (
             et == QEvent.Type.MouseButtonPress
             and isinstance(event, QMouseEvent)
-            and event.button() == Qt.MouseButton.LeftButton
+            and event.button()
+            in (
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.RightButton,
+            )
         ):
             if not index.isValid():
                 return False
+            # RIGHT press: consumed WITHOUT any action (no toggle/copy) -
+            # QListView's own press handler would move the current index and
+            # re-anchor rows taller than the viewport (the same jump the left
+            # press is consumed for); the menu itself arrives later as a
+            # ContextMenu event, which this consumption does not affect.
+            if event.button() == Qt.MouseButton.RightButton:
+                return True
             # run the hit action (copy / link / path chip / header toggle)...
             _ = self._handle_press(event, index, option)
             # ...and ALWAYS consume the press. QListView must never see it:
@@ -1180,20 +1191,60 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             return raw
         return os.path.normpath(os.path.join(self._base_dir or "", raw))
 
+    def file_target(self, block: BlockNode) -> tuple[str, int] | None:
+        """(absolute path, 1-based line or 0) if the block addresses a file -
+        the same refs semantics the header path hit uses, exposed for the
+        context menu (Open file / Copy path)."""
+        refs = block.refs
+        raw = refs.get("abs") or refs.get("path")
+        if not isinstance(raw, str) or not raw:
+            return None
+        line = refs.get("line")
+        return self._resolve_path(raw), int(line) if isinstance(line, int) else 0
+
+    def link_target(
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        option: QStyleOptionViewItem,
+        pos: QPoint,
+    ) -> tuple[str, int] | None:
+        """(absolute path, line) for a file link under the cursor - the exact
+        resolution the left-click "link" hit performs, exposed for the menu."""
+        lay = self.layout_for(index, option)
+        if lay is None:
+            return None
+        local = QPointF(pos - option.rect.topLeft())
+        for entry in lay.entries:
+            for rect, href in entry.anchors:
+                if rect.contains(local):
+                    path, line = parse_file_href(href)
+                    if path:
+                        return self._resolve_path(path), line
+        return None
+
     def hit_test(
         self,
         index: QModelIndex | QPersistentModelIndex,
         option: QStyleOptionViewItem,
         pos: QPoint,
     ) -> tuple[str, str] | None:
-        """Hit test for a viewport-coordinate point: -> (block_id, part)."""
+        """Hit test for a viewport-coordinate point: -> (block_id, part).
+
+        Extends the press/hover hit set with "body": the context menu counts
+        a point inside a block's body as a hit ON the block, while click and
+        hover semantics deliberately ignore the plain body region.
+        """
         lay = self.layout_for(index, option)
         if lay is None:
             return None
-        hit = self._hit(lay, pos - option.rect.topLeft())
-        if hit is None:
-            return None
-        return hit[0].block_id, hit[1]
+        local = pos - option.rect.topLeft()
+        hit = self._hit(lay, local)
+        if hit is not None:
+            return hit[0].block_id, hit[1]
+        for entry in lay.entries:
+            if entry.body_rect is not None and entry.body_rect.contains(local):
+                return entry.block_id, "body"
+        return None
 
     @staticmethod
     def _hit(lay: _Layout, local: QPoint) -> tuple[_Entry, str] | None:

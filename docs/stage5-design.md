@@ -504,3 +504,47 @@ Pygments-токена в rich-text оставался печатный «>» (fe
 первого коммита; всплыло на shell-превью, т.к. юнит-тесты дифф/маркдаун
 проверяли наличие цветов, а не текст). Регресс: plainText-эквалайти
 (test_no_stray_angle_bracket_in_highlighted_text).
+
+### 10.11 Контекстное меню по правому клику (C19, 2026-12-20)
+
+Composition-политика: состав меню определяется хит-целью — **блок → панель
+карточки → пустой viewport**. Хит — `RecursiveCardDelegate.hit_test`
+(публичный; расширяет press/hover-набор частью «body»: для меню тело блока —
+тоже хит по блоку, хотя клик/hover тело сознательно игнорируют). Сборка —
+`ChatListView._menu_at`, попап — отдельный шов `_show_menu` (тесты забирают
+меню без вложенного event loop).
+
+Сворачивание:
+
+- Expand/Collapse — ровно один уровень: двухступенчатая свёртка (группа
+  C17 → tool-фолд B7) остаётся читабельным дефолтом;
+- Expand all/Collapse all — поддерево блока (prefix по path-id
+  `<card>#i/j/...`), вся карточка, вся сессия — batch-методы контроллера
+  (`set_collapsed_subtree/_card/_all`) пишут в тот же override-словарь,
+  т.е. переживают перестройки mapper'а при стриминге;
+- availability (`foldable_flags`) — неактивные пункты, форма меню стабильна
+  по типу элемента; `_foldable` = clickable && (text||children) — у TEXT без
+  заголовка-свёртки фантомного фолда нет.
+
+Файловые действия: `file_target` блока (abs→path, как path-хит) и
+`link_target` — file-ссылка под курсором (тот же обход anchors +
+`parse_file_href` + `_resolve_path`, что у левого клика).
+
+Обвязка событий:
+
+- политика CustomContextMenu на вью; ContextMenu-событие, пришедшее в
+  viewport (у самого вьюпорта политика Default), штатно всплывает по
+  родительской цепи до view, координаты остаются viewport-относительными;
+- правый пресс делегат поглощает без действия — ровно та же защита от
+  сдвига current index / перякоривания строчек выше viewport, что и для
+  левого (§10.4);
+- синтез ContextMenu по right-release — ответственность **платформенного
+  плагина** (QXcb), а не общего QPA-слоя: на offscreen он не генерируется
+  даже для QTest-событий.
+
+Грабель (окружение, не upstream): QTest-доставка мыши через оконный слой на
+**shown** offscreen-окне segfault'ит ЛЮБУЮ scroll area — даже голый
+QListView+QStringListModel (PySide6 6.12/offscreen). Rig окно не показывает
+(коммент про «regrows» в §10.3), поэтому тесты меню подают
+QContextMenuEvent в viewport напрямую (sendEvent), а потребление правого
+пресса проверяется прямым вызовом `editorEvent`.
