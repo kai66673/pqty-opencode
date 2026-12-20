@@ -5,9 +5,11 @@
 
 Layout model: each block renders as an optional header row (collapse marker,
 title, status chip, copy icon) plus a body drawn from a per-block
-``QTextDocument`` (markdown + Pygments for TEXT, colored ``+/-`` lines for
-DIFF, monospace preformatted for TOOL/REASONING). Collapsed blocks show the
-header only; SUBAGENT children are indented recursively.
+``QTextDocument`` (markdown + Pygments for TEXT, colored ``+/-`` lines with
+word-level emphasis for DIFF; TOOL bodies paint by the mapper's ``language``
+presentation tag - shell commands get bash highlighting; monospace
+preformatted otherwise). Collapsed blocks show the header only; SUBAGENT
+children are indented recursively.
 
 All geometry and documents are computed once per
 ``(card_id, revision, width)`` and kept in an LRU (200 entries) - sizeHint,
@@ -20,6 +22,7 @@ The delegate owns no state: header clicks go through the controller's
 
 from __future__ import annotations
 
+import difflib
 import html as html_mod
 import os
 import re
@@ -32,6 +35,9 @@ from typing import Any
 from urllib.parse import quote
 
 import markdown
+from pygments import highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import get_lexer_by_name
 from PySide6.QtCore import (
     QEvent,
     QModelIndex,
@@ -259,34 +265,135 @@ def _markdown_for(dark: bool) -> markdown.Markdown:
     return md
 
 
-_COLOR_SPAN_RE = re.compile(r'<span style="[^"]*?color:\s*(#[0-9A-Fa-f]{3,8})[^"]*"')
+# the closing ">" must be part of the match: markdown/Pygments tags then
+# vanish cleanly; leaving it behind painted a stray ">" after every colored
+# token (found in the C18 shell-body preview; latent in fenced code since
+# the first commit - only color assertions hid it)
+_COLOR_SPAN_RE = re.compile(r'<span style="[^"]*?color:\s*(#[0-9A-Fa-f]{3,8})[^"]*">')
 _BARE_SPAN_RE = re.compile(r"<span([^>]*)>")
-_DIFF_COLORS = {"+": "#1a7f37", "-": "#cf222e", "@": "#8250df"}
-_DIFF_COLORS_DARK = {"+": "#3fb950", "-": "#f85149", "@": "#d2a8ff"}
 
 
 def markdown_to_qthtml(text: str, dark: bool = False) -> str:
     """markdown -> Qt rich-text subset (inline Pygments colors as <font>)."""
     md = _markdown_for(dark)
     _ = md.reset()
-    body = md.convert(text)
-    body = _COLOR_SPAN_RE.sub(lambda m: '<font color="' + m.group(1) + '">', body)
-    # any spans left over (Pygments emits bare <span> markers): plain <font>
-    body = _BARE_SPAN_RE.sub(lambda m: "<font" + m.group(1) + ">", body)
-    body = body.replace("</span>", "</font>")
+    body = _spans_to_fonts(md.convert(text))
     body = body.replace("<pre", '<pre style="font-family:monospace; white-space:pre-wrap"')
     return body
 
 
+def _spans_to_fonts(body: str) -> str:
+    """Pygments/markdown spans -> Qt-supported <font> tags."""
+    body = _COLOR_SPAN_RE.sub(lambda m: '<font color="' + m.group(1) + '">', body)
+    # any spans left over (Pygments emits bare <span> markers): plain <font>
+    body = _BARE_SPAN_RE.sub(lambda m: "<font" + m.group(1) + ">", body)
+    return body.replace("</span>", "</font>")
+
+
+_HL_FORMATTERS: dict[bool, Any] = {}
+_HL_LEXERS: dict[str, Any] = {}
+
+
+def highlight_code(code: str, lang: str, dark: bool) -> str:
+    """Pygments inline colors for a code fragment: <font> spans, no wrapper.
+
+    Used for TOOL bodies tagged via ``BlockNode.language`` (the mapper's
+    presentation tag; kind-driven structure stays untouched).
+    """
+    lexer = _HL_LEXERS.get(lang)
+    if lexer is None:
+        try:
+            lexer = get_lexer_by_name(lang)
+        except Exception:
+            lexer = get_lexer_by_name("text")
+        _HL_LEXERS[lang] = lexer
+    fmt = _HL_FORMATTERS.get(dark)
+    if fmt is None:
+        fmt = HtmlFormatter(style=_MD_STYLES[dark], noclasses=True, nowrap=True)
+        _HL_FORMATTERS[dark] = fmt
+    return _spans_to_fonts(highlight(code, lexer, fmt)).strip()
+
+
+_DIFF_COLORS = {"+": "#1a7f37", "-": "#cf222e", "@": "#8250df"}
+_DIFF_COLORS_DARK = {"+": "#3fb950", "-": "#f85149", "@": "#d2a8ff"}
+# word-diff emphasis for substrings that really changed inside a -/+ pair;
+# equal parts of those lines dim toward the card canvas instead
+_DIFF_EMPH = {False: {"+": "#116329", "-": "#82071e"}, True: {"+": "#7ee787", "-": "#ffa198"}}
+_DIFF_CANVAS = {False: "#ffffff", True: "#0d1117"}
+
+
+def _pair_diff_peers(lines: list[str]) -> dict[int, str]:
+    """Pair consecutive -runs with the +-run right behind them (word-diff
+    peers by position); --- / +++ file header lines never join a pair."""
+    peers: dict[int, str] = {}
+    i, n = 0, len(lines)
+    while i < n:
+        if lines[i][:1] != "-" or lines[i].startswith("--- "):
+            i += 1
+            continue
+        minus: list[int] = []
+        while i < n and lines[i][:1] == "-" and not lines[i].startswith("--- "):
+            minus.append(i)
+            i += 1
+        plus: list[int] = []
+        while i < n and lines[i][:1] == "+" and not lines[i].startswith("+++ "):
+            plus.append(i)
+            i += 1
+        if len(minus) != len(plus):
+            continue  # skewed runs (-5/+1) mis-align: keep whole-line color
+        for a, b in zip(minus, plus, strict=True):
+            peers[a] = lines[b][1:]
+            peers[b] = lines[a][1:]
+    return peers
+
+
+def _mix_hex(a: str, b: str, t: float) -> str:
+    return _mix(QColor(a), QColor(b), t).name(QColor.NameFormat.HexRgb)
+
+
 def diff_to_qthtml(text: str, dark: bool = False) -> str:
-    """unified diff -> <pre> with per-line colors (no Pygments, cheap)."""
+    """unified diff -> <pre> with per-line colors + word-level diff (C18).
+
+    Paired -/+ lines (same hunk, positionally aligned) dim the equal runs and
+    bold only the truly changed substrings - typical single-line edits read
+    as *what* moved, not *where*. Unpaired lines keep the cheap per-line
+    color; git ``Index:``/``====`` file headers take the hunk color.
+    """
     colors = _DIFF_COLORS_DARK if dark else _DIFF_COLORS
-    lines: list[str] = []
-    for line in text.splitlines():
-        safe = html_mod.escape(line.replace("\t", "    ")) or "&nbsp;"
-        color = colors.get(line[:1])
-        lines.append(f'<font color="{color}">{safe}</font>' if color else safe)
-    return '<pre style="font-family:monospace; white-space:pre-wrap">' + "\n".join(lines) + "</pre>"
+    emph = _DIFF_EMPH[dark]
+    canvas = _DIFF_CANVAS[dark]
+    lines = text.splitlines()
+    peers = _pair_diff_peers(lines)
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        safe = html_mod.escape(line.replace("\t", "    "))
+        marker, color = line[:1], colors.get(line[:1])
+        peer = peers.get(i)
+        if line.startswith(("Index:", "====")):
+            out.append(f'<font color="{colors["@"]}">{safe}</font>')
+            continue
+        if peer is None:
+            out.append(f'<font color="{color}">{safe or "&nbsp;"}</font>' if color else safe)
+            continue
+        own = line[1:]
+        kind_key = "+" if marker == "+" else "-"
+        emph_col = emph[kind_key]
+        base_col = colors[kind_key]
+        dim_col = _mix_hex(base_col, canvas, 0.5)
+        parts = [f'<font color="{base_col}">{marker}</font>']
+        matcher = difflib.SequenceMatcher(None, own, peer, autojunk=False)
+        for tag, i1, i2, _, _ in matcher.get_opcodes():
+            seg = html_mod.escape(own[i1:i2].replace("\t", "    "))
+            if not seg:
+                continue
+            if tag == "equal":
+                parts.append(f'<font color="{dim_col}">{seg}</font>')
+            else:
+                parts.append(f'<b><font color="{emph_col}">{seg}</font></b>')
+        if len(parts) == 1:
+            parts.append("&nbsp;")
+        out.append("".join(parts))
+    return '<pre style="font-family:monospace; white-space:pre-wrap">' + "\n".join(out) + "</pre>"
 
 
 def escaped_pre(text: str, extra_style: str = "") -> str:
@@ -588,10 +695,32 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             doc.setHtml(escaped_pre(block.text, "color:" + notice))
         else:  # TOOL
             doc.setDefaultFont(mono)
-            html, pairs = linkify_paths(
-                escaped_pre(block.text), self._base_dir, self._c(option, "Highlight").name()
-            )
-            doc.setHtml(wrap + html + "</div>")
+            # presentation tag from the mapper (C18): the shell body starts
+            # with "$ cmd" - colorize it as a shell command, keep the output
+            # plain monospace underneath
+            if block.language == "shell" and block.text.startswith("$ "):
+                cmd, _, tail = block.text[2:].partition("\n")
+                prompt = f'<font color="{self._c(option, "Highlight").name()}">$</font>'
+                pre = (
+                    '<pre style="font-family:monospace; white-space:pre-wrap">'
+                    + prompt
+                    + (" " + highlight_code(cmd, "shell", dark) if cmd else "")
+                    + "</pre>"
+                )
+                if tail:
+                    out_html, pairs = linkify_paths(
+                        escaped_pre(tail),
+                        self._base_dir,
+                        self._c(option, "Highlight").name(),
+                    )
+                    doc.setHtml(wrap + pre + out_html + "</div>")
+                else:
+                    doc.setHtml(wrap + pre + "</div>")
+            else:
+                html, pairs = linkify_paths(
+                    escaped_pre(block.text), self._base_dir, self._c(option, "Highlight").name()
+                )
+                doc.setHtml(wrap + html + "</div>")
         return doc, pairs
 
     @staticmethod

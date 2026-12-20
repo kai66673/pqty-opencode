@@ -370,7 +370,7 @@ B8 добавил в `_paint_head` два прохода: жирный бейд�
 строка, идеально помещающаяся в ширину, обрезается. В шапке это резало сам
 бейдж («user» -> «u...», width брали=min(advance, head_width)). Паттерн
 защиты: elide вызывать только при `advance > width`, иначе — оригинал.
-(Кандидат в upstream-репорты, п.22 ROADMAP: документация говорит «fits»,
+(Кандидат в upstream-репорты, п.23 ROADMAP: документация говорит «fits»,
 реализация требует строгого неравенства.)
 
 Регресс: `test_head_badge_painted_once_not_ghosted` — по синим пикселям
@@ -472,3 +472,35 @@ Path-id оверрайдов детей группы (`card#i/j`) плывут �
   путь по уровням, оверрайды/хит-тесты адресуют любую глубину;
 - DIFF и SUBAGENT — сателлиты своего TOOL-блока (общий `refs["tool_id"]`),
   соседи, а не дети: один API-part разворачивается в соседние блоки.
+
+
+### 10.10 Наглядная отрисовка tool-блоков (C18, 2026-12-20)
+
+Семейная name-политика — только в mapper'е (`_tool_title`/`_diff_source`/
+`_stat_suffix`/`_tool_body`); делегат получает content + presentation-tag
+`BlockNode.language` («diff»/«shell») — поле existed и ранее, но было мёртвым.
+Инвариант сохранён: name→mapper, kind+language→delegate; состав блоков
+tool-call (TOOL + опциональные спутники DIFF/SUBAGENT) и геометрия layout
+не изменились — «наглядность без плодения сворачиваемых секций».
+
+- shell: `$ command` + Pygments(bash) в ветке TOOL (`highlight_code`,
+  noclasses/nowrap + span→font), output остаётся plain/linkify;
+- edit: канон DIFF-источника — `meta.files[].patch` (настоящий git-патч с
+  реальными номерами и counters additions/deletions → «(+a −d)» в DIFF-
+  заголовке); фолбэки: input diff/patch → difflib old/new (номера
+  фрагмент-относительные, задокументировано);
+- write: new-file diff (`--- /dev/null`, `@@ -0,0 +1,N @@`), «(+N)» в
+  TOOL-заголовке (не дублируем счётчики на двух заголовках);
+- grep/glob: заголовок `grep: pattern  in path`; read: input JSON исключён
+  из тела (path в заголовке — тот же refs.path для link-хитбокса);
+- word-level diff: `-/+` пары равной длины (перекос — whole-line, выравнивание
+  zip по позиции даёт ложные bold), difflib char-opcodes: changed → bold +
+  ярче, equal → приглушение подложкой;
+- Pygments-стили совпадают с codehilite (_MD_STYLES native/default по палитре).
+
+Находка (грабель, в upstream-лист не идёт — наша ошибка): span→font конверсия
+(_COLOR_SPAN_RE) съедала атрибуты до кавычки, но не «>» тега — после каждого
+Pygments-токена в rich-text оставался печатный «>» (fenced code в TEXT с
+первого коммита; всплыло на shell-превью, т.к. юнит-тесты дифф/маркдаун
+проверяли наличие цветов, а не текст). Регресс: plainText-эквалайти
+(test_no_stray_angle_bracket_in_highlighted_text).

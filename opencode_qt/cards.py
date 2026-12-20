@@ -35,11 +35,16 @@ Topology and terminology (fixed 2026-12-20; the code names are canonical):
   overrides and hit tests address any depth);
 * DIFF and SUBAGENT are satellites: siblings of their TOOL block sharing
   ``refs["tool_id"]`` - one API part unfolds into sibling blocks, never an
-  intra-block tree.
+  intra-block tree;
+* ``BlockNode.language`` is the mapper's presentation tag for the delegate's
+  body paint (``"diff"``, ``"shell"``): tool NAMES never reach the delegate
+  (C18) - the mapper decides per family, the delegate branches on kind+tag
+  and shares one layout for everything.
 """
 
 from __future__ import annotations
 
+import difflib
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -525,18 +530,27 @@ def _tool_blocks(
     if path:
         refs["path"] = path
 
-    title = f"{tool_name}: {path}" if path else tool_name
+    # C18 family content policy (title wording, diff source, body shape,
+    # language tag) - the block COUNT of a tool call (optional DIFF satellite
+    # + TOOL + optional SUBAGENT satellite) is unchanged on purpose: clearer
+    # rendering must never mean more fold regions.
+    title = _tool_title(tool_name, tool_input, path)
     if status in ("running", "streaming"):
         title += "  ⋯"
 
+    diff_text, additions, deletions = _diff_source(tool_name, tool_input, meta, path)
+    stat = _stat_suffix(additions, deletions)
     blocks: list[BlockNode] = []
-    # Diff-ish block for file tools (unified diff in input if present)
-    diff_text = _extract_diff(tool_input)
     if diff_text:
+        diff_title = f"Diff: {path or tool_name}"
+        # +/- counters ride the header; write shows them on its own tool
+        # header instead (one number pair per call, never doubled)
+        if stat and tool_name != "write":
+            diff_title += " " + stat
         blocks.append(
             BlockNode(
                 kind=BlockKind.DIFF,
-                title=f"Diff: {path or tool_name}",
+                title=diff_title,
                 text=diff_text,
                 language="diff",
                 status=status,
@@ -550,14 +564,9 @@ def _tool_blocks(
                 refs=refs,
             )
         )
-    body_parts: list[str] = []
-    if tool_input is not None and not diff_text:
-        body_parts.append(json.dumps(tool_input, ensure_ascii=False, indent=None)[:800])
-    if output:
-        body_parts.append(output)
-    if seg.get("error"):
-        body_parts.append(str(seg["error"]))
-    body = "\n".join(p for p in body_parts if p)
+    language, body = _tool_body(tool_name, tool_input, output, diff_text, seg.get("error"))
+    if tool_name == "write" and stat:
+        title += " " + stat
     # finished noisy tools (shell/edit/read/grep) fold regardless of size;
     # this only changes the mapper preference - a user toggle still wins
     # until the mapper re-folds (see ChatController._apply_overrides)
@@ -570,6 +579,7 @@ def _tool_blocks(
             kind=BlockKind.TOOL,
             title=title,
             text=body,
+            language=language,
             status=status,
             collapsed=collapsed,
             refs=refs,
@@ -601,14 +611,123 @@ def _tool_path(tool_input: dict[str, Any] | None) -> str:
     return ""
 
 
-def _extract_diff(tool_input: dict[str, Any] | None) -> str:
+def _tool_title(tool_name: str, tool_input: dict[str, Any] | None, path: str) -> str:
+    # search tools: the pattern is the informative bit, the path is secondary
+    if tool_name in _SEARCH_TOOLS and isinstance(tool_input, dict):
+        pattern = tool_input.get("pattern")
+        if isinstance(pattern, str) and pattern:
+            head = f"{tool_name}: {pattern[:60]}"
+            return f"{head}  in {path}" if path else head
+    return f"{tool_name}: {path}" if path else tool_name
+
+
+def _diff_source(
+    tool_name: str, tool_input: dict[str, Any] | None, meta: dict[str, Any], path: str
+) -> tuple[str, int | None, int | None]:
+    """(diff text, additions, deletions) - presentation only, no semantics.
+
+    Priority: server-computed git patches in ``meta.files[].patch`` (REAL
+    hunks with true line numbers - the canonical source), explicit input
+    diff/patch fields, then synthesis: write -> all-additions new-file patch
+    of the content; other file tools -> difflib over old/new fragments (hunk
+    numbers are fragment-relative here, the honest fallback when the server
+    sent no patch metadata).
+    """
+    if tool_name in FILE_TOOLS:
+        files = meta.get("files")
+        patches: list[str] = []
+        adds = dels = 0
+        have_stat = False
+        if isinstance(files, list):
+            for entry in files:
+                if not isinstance(entry, dict):
+                    continue
+                patch = entry.get("patch")
+                if isinstance(patch, str) and patch.strip():
+                    patches.append(patch.rstrip("\n"))
+                for key, acc in (("additions", "a"), ("deletions", "d")):
+                    value = entry.get(key)
+                    if isinstance(value, int):
+                        have_stat = True
+                        if acc == "a":
+                            adds += value
+                        else:
+                            dels += value
+        if patches:
+            return (
+                "\n".join(patches),
+                (adds if have_stat else None),
+                (dels if have_stat else None),
+            )
     if not tool_input:
-        return ""
+        return "", None, None
     for key in ("diff", "patch", "unified_diff", "unifiedDiff"):
         value = tool_input.get(key)
         if isinstance(value, str) and value.strip():
-            return value
+            return value, None, None
+    if tool_name == "write":
+        content = tool_input.get("content")
+        if isinstance(content, str) and content.strip():
+            lines = content.replace("\r\n", "\n").rstrip("\n").split("\n")
+            plus = "\n".join(f"+{line}" for line in lines)
+            header = f"--- /dev/null\n+++ b/{path or tool_name}\n@@ -0,0 +1,{len(lines)} @@"
+            return f"{header}\n{plus}", len(lines), 0
+    if tool_name in FILE_TOOLS:
+        old = tool_input.get("oldString") or tool_input.get("old_string") or ""
+        new = tool_input.get("newString") or tool_input.get("new_string") or ""
+        if old or new:
+            name = path or "fragment"
+            frag = difflib.unified_diff(
+                old.replace("\r\n", "\n").splitlines(),
+                new.replace("\r\n", "\n").splitlines(),
+                fromfile=name,
+                tofile=name,
+                lineterm="",
+            )
+            return "\n".join(frag), None, None
+    return "", None, None
+
+
+def _stat_suffix(additions: int | None, deletions: int | None) -> str:
+    if additions is None and deletions is None:
+        return ""
+    a, d = additions or 0, deletions or 0
+    if a and d:
+        return f"(+{a} -{d})"
+    if a:
+        return f"(+{a})"
+    if d:
+        return f"(-{d})"
     return ""
+
+
+def _tool_body(
+    tool_name: str,
+    tool_input: dict[str, Any] | None,
+    output: str,
+    diff_text: str,
+    error: Any,
+) -> tuple[str | None, str]:
+    """Body text + paint tag (``language``) for the TOOL block.
+
+    ``shell`` tag = the delegate colorizes the leading "$ cmd" line; JSON
+    input dumps stay only for tools with no better rendering (generic).
+    ``read`` drops the JSON: its only field is the path, already in the
+    header (and clickable through it).
+    """
+    parts: list[str] = []
+    language: str | None = None
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if tool_name in _COMMAND_TOOLS and isinstance(command, str) and command.strip():
+        parts.append("$ " + command)
+        language = "shell"
+    elif tool_name != "read" and tool_input is not None and not diff_text:
+        parts.append(json.dumps(tool_input, ensure_ascii=False, indent=None)[:800])
+    if output:
+        parts.append(output)
+    if error:
+        parts.append(str(error))
+    return language, "\n".join(p for p in parts if p)
 
 
 # ------------------------------------------------------------- console debug

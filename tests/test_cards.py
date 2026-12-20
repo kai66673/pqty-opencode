@@ -400,3 +400,133 @@ def test_activity_interlude_breaks_runs() -> None:
         BlockKind.TEXT,
         BlockKind.TOOL,
     ]
+
+
+# ------------------------------------------------ tool-family rendering (C18)
+def _raw_tool(tid: str, name: str, state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": "msg_a1",
+        "type": "assistant",
+        "time": {"created": 20},
+        "content": [{"type": "tool", "id": tid, "name": name, "state": state}],
+    }
+
+
+def test_edit_diff_prefers_server_patch_with_stats() -> None:
+    patch = "Index: a.py\n====\n--- a.py\n+++ a.py\n@@ -137,13 +137,8 @@\n ctx\n-x\n+y"
+    msg = _raw_tool(
+        "t1",
+        "edit",
+        {
+            "status": "completed",
+            "input": {"path": "a.py", "oldString": "x", "newString": "y"},
+            "content": [{"type": "text", "text": "Edited a.py"}],
+            "metadata": {
+                "files": [
+                    {
+                        "file": "a.py",
+                        "patch": patch,
+                        "additions": 1,
+                        "deletions": 1,
+                        "status": "modified",
+                    }
+                ]
+            },
+        },
+    )
+    blocks = build_cards([msg])[0].blocks
+    diff = next(b for b in blocks if b.kind is BlockKind.DIFF)
+    assert diff.text == patch, "canonical source: the REAL server patch with true line numbers"
+    assert diff.title == "Diff: a.py (+1 -1)", "meta counters ride the diff header"
+    tool = next(b for b in blocks if b.kind is BlockKind.TOOL)
+    assert "oldString" not in tool.text and tool.text == "Edited a.py"
+
+
+def test_edit_falls_back_to_honest_difflib_without_meta_patch() -> None:
+    msg = _raw_tool(
+        "t1",
+        "edit",
+        {
+            "status": "completed",
+            "input": {"path": "a.py", "oldString": "keep\nx", "newString": "keep\ny"},
+            "content": [{"type": "text", "text": "ok"}],
+            "metadata": {},
+        },
+    )
+    blocks = build_cards([msg])[0].blocks
+    diff = next(b for b in blocks if b.kind is BlockKind.DIFF)
+    assert diff.text.startswith("--- a.py") and diff.text.count("\n") >= 4
+    assert any(line.startswith("-x") for line in diff.text.splitlines())
+    assert any(line.startswith("+y") for line in diff.text.splitlines())
+
+
+def test_write_becomes_new_file_diff_with_stat() -> None:
+    msg = _raw_tool(
+        "t1",
+        "write",
+        {
+            "status": "completed",
+            "input": {"path": "p.py", "content": "line1\nline2"},
+            "content": [{"type": "text", "text": "Created"}],
+            "metadata": {},
+        },
+    )
+    blocks = build_cards([msg])[0].blocks
+    tool = next(b for b in blocks if b.kind is BlockKind.TOOL)
+    diff = next(b for b in blocks if b.kind is BlockKind.DIFF)
+    assert tool.title == "write: p.py (+2)", "the stat lives on ONE header, never both"
+    assert diff.title == "Diff: p.py"
+    assert [
+        pl for pl in diff.text.splitlines() if pl.startswith("+") and not pl.startswith("+++")
+    ] == [
+        "+line1",
+        "+line2",
+    ]
+    assert tool.text == "Created", "no content JSON dump: the diff shows it"
+
+
+def test_shell_body_is_command_and_gets_language_tag() -> None:
+    msg = _raw_tool(
+        "t1",
+        "shell",
+        {
+            "status": "completed",
+            "input": {"command": "ls -la", "timeout": 30},
+            "content": [{"type": "text", "text": "total 12"}],
+            "metadata": {},
+        },
+    )
+    tool = next(b for b in build_cards([msg])[0].blocks if b.kind is BlockKind.TOOL)
+    assert tool.text == "$ ls -la\ntotal 12", "shell reads as a prompt, not as input JSON"
+    assert tool.language == "shell", "presentation tag for the delegate"
+
+
+def test_read_body_drops_input_json() -> None:
+    msg = _raw_tool(
+        "t1",
+        "read",
+        {
+            "status": "completed",
+            "input": {"path": "/x/a.py"},
+            "content": [{"type": "text", "text": "1: import os"}],
+            "metadata": {},
+        },
+    )
+    tool = next(b for b in build_cards([msg])[0].blocks if b.kind is BlockKind.TOOL)
+    assert tool.text == "1: import os", "read's only input field (path) is already the title"
+    assert tool.title == "read: /x/a.py"
+
+
+def test_search_title_uses_pattern() -> None:
+    msg = _raw_tool(
+        "t1",
+        "grep",
+        {
+            "status": "completed",
+            "input": {"pattern": "TODO", "path": "/src"},
+            "content": [{"type": "text", "text": "a.py:1: TODO"}],
+            "metadata": {},
+        },
+    )
+    tool = next(b for b in build_cards([msg])[0].blocks if b.kind is BlockKind.TOOL)
+    assert tool.title == "grep: TODO  in /src"

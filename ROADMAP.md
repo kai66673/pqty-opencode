@@ -179,19 +179,42 @@
       test_small_text_blocks_render_headerless);
     - path-id оверрайдов внутри группы (`card#i/j`) съезжают при смене состава
       рана — принятый трактат (тот же, что у C16).
-:** hit-rate layout-LRU, шторм sizeHint при
+18. **Наглядная отрисовка tool-блоков — сделано (C18):** name-политика
+    семействами живёт только в mapper'е, делегат получает content +
+    presentation-tag `BlockNode.language` (поле `language` ранее простаивало);
+    число и геометрия блоков на tool-call не меняются — никаких новых
+    сворачиваемых секций:
+    - shell: тело «$ команда» вместо input JSON, тег «shell» → «$» цветом
+      Highlight + bash-подсветка Pygments командной строки;
+    - edit: DIFF-спутник из НАСТОЯЩЕГО git-патча `meta.files[].patch`
+      (реальные номера строк; счётчики → «Diff: path (+13 −8)»); без meta —
+      input diff/patch, при их отсутствии difflib по old/new (номера
+      фрагмент-относительные — честный фолбэк); input JSON не дублируется;
+    - write: new-file diff из content, «(+N)» в заголовке инструмента
+      (одна пара чисел на вызов, не дублируется на двух заголовках);
+    - read: тело без input JSON (path уже в заголовке); grep/glob:
+      «grep: pattern  in path»;
+    - word-level diff для DIFF-пар равной длины: жирным только изменившиеся
+      подстроки, совпадающие части приглушены; перекос серий (-5/+1) не
+      выравнивается — whole-line; Index/==== в цвет хунков;
+    - инвариант: name→mapper, kind+language→delegate (layout един для всех);
+    - находка из превью: `_COLOR_SPAN_RE` матчил opening-span без завершающей
+      «>» — мусорный символ после каждого подсвеченного токена, жил в fenced
+      code с первого коммита (тесты проверяли цвета, не текст; регресс
+      test_no_stray_angle_bracket_in_highlighted_text).
+19. **C10: профиль 1000+ карточек:** hit-rate layout-LRU, шторм sizeHint при
     `relayout_now` (touch_all всех строк) — ограничить пересчёт видимыми +/-
     N рядами, остальные отложенно.
-19. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
+20. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
     реконнекта и явный индикатор backoff-повторов.
-20. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
+21. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
     `logging` с уровнями; OPENCODE_QT_DEBUG как настройка формата.
 
 ## E. Дистрибуция и upstream
 
-21. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
+22. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
     «Установка и запуск» в README (`opencode-chat`, флаги).
-22. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
+23. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
     = конец совпадения (документация обещает «cursor holding the range»);
     `QTextLine.cursorToX` принимает позиции в масштабе layout, а не строки;
     `QFontMetrics.elidedText` схлопывает текст и при `width == advance`
@@ -203,5 +226,7 @@
 отлов в CI). Приоритет: B7 и B8 закрыты (сворачивание shell/edit/read/grep; различимые
 USER/ASSISTANT); C15 (публичный API) и B4 (хоткеи Home/End/Ctrl+Home/Ctrl+End)
 закрыты; B5 снят решением пользователя; C16 (цельная карточка хода:
-compaction/synthetic склеивают, idle невидим) закрыта. Далее: C10 (ленивая
-история — теперь ещё и из-за потолка высоты гигантских карточек), B9.
+compaction/synthetic склеивают, idle невидим), C17 (activity-группы шагов
+со счётчиками) и C18 (наглядная отрисовка tool-блоков) закрыты. Далее: B9
+(меню сессий), C10 (профиль 1000+ строк — потолок высоты отодвинут, но всё
+ещё нужен).

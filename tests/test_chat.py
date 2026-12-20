@@ -1536,3 +1536,60 @@ def test_wrapped_path_anchor_covers_every_visual_line(qapp: QApplication) -> Non
             )
     finally:
         rig.view.delegate.fileRequested.disconnect(_conn)
+
+
+# ------------------------------------------------ tool-family rendering (C18)
+def test_diff_word_level_emphasis_and_index_headers() -> None:
+    """Paired -/+ lines: only the really changed words go bold+emph; the
+    equal prefix stays dim. git Index/==== headers take the hunk color."""
+    html = diff_to_qthtml(
+        "Index: a.py\n====\n@@ -1,2 +1,2 @@\n keep\n-keep removed\n+keep replaced\n tail",
+        dark=True,
+    )
+    assert "<b><font" in html, "changed words emphasized"
+    assert "<b>keep" not in html and "<b> tail" not in html, "equal parts stay plain"
+    assert html.count("#d2a8ff") >= 2, "Index: and ==== colored like hunks"
+
+
+def test_diff_file_header_lines_never_word_pair() -> None:
+    html = diff_to_qthtml("--- a.py\n+++ a.py\n@@ -1 +1 @@\n-x\n+y")
+    assert "<b>" not in html.split("@@")[0], "---/+++ names are not word-diffed"
+
+
+def test_highlight_code_inline_only() -> None:
+    from opencode_qt.chat_delegate import highlight_code
+
+    html = highlight_code("ls -la && echo hi", "shell", True)
+    assert "<font" in html, "pygments colors land inline"
+    assert "<pre" not in html and "<div" not in html, "no block wrappers"
+
+
+def test_shell_tool_body_uses_language_tag(qapp: QApplication) -> None:
+    rig = Rig(qapp)  # fakes HISTORY: bash tool, command "ls", output "file"
+    folded = rig.controller.find_block("msg_a1#2")
+    assert folded is not None
+    assert folded.language == "shell" and folded.text == "$ ls\nfile"
+    rig.controller.toggle_collapse("msg_a1#2")
+    rig.controller.sync_now()
+    block = rig.controller.find_block("msg_a1#2")
+    assert block is not None
+    doc, _pairs = rig.view.delegate._make_doc(block, rig.option_for(1))
+    assert doc.toPlainText().startswith("$ ls"), "the prompt line survives coloring"
+    assert "file" in doc.toPlainText()
+
+
+def test_no_stray_angle_bracket_in_highlighted_text() -> None:
+    """Regression (C18 preview find): the span->font conversion matched the
+    tag up to its closing quote but not the ">", leaving a stray symbol after
+    every colored token - invisible in tests (color assertions only) and in
+    markdown fenced code, visible at last in the shell body."""
+    from PySide6.QtGui import QTextDocument
+
+    from opencode_qt.chat_delegate import highlight_code
+
+    doc = QTextDocument()
+    doc.setHtml(highlight_code("ls && echo hi", "shell", True))
+    assert doc.toPlainText() == "ls && echo hi"
+    doc2 = QTextDocument()
+    doc2.setHtml(markdown_to_qthtml("```python\nx = 1\n```", True))
+    assert doc2.toPlainText().strip() == "x = 1"
