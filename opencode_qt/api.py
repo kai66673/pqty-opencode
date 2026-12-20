@@ -4,9 +4,14 @@ All endpoints live under ``/api/...`` (the V1-style ``/session`` paths are gone)
 Key operations used by the widget:
 
 * ``GET  /api/session``                     - list sessions (cursor pagination,
-  ``parentID=null`` keeps top-level sessions only)
+  ``parentID=null`` keeps top-level sessions only; ``search=`` filters by title,
+  ``order=asc|desc`` sorts by ``time.updated`` - NOT by id/created)
 * ``POST /api/session``                     - create session (``location.directory``
   picks the project; retries with the same ``id`` are safe)
+* ``PATCH /api/session/{id}``               - rename (``{"title": ...}`` -> 204
+  empty body; live probe 2.6.4; ``PUT`` is not routed)
+* ``DELETE /api/session/{id}``              - delete (204; SSE then emits
+  ``session.renamed`` / ``session.deleted`` - live probe 2.6.4)
 * ``GET  /api/session/{id}/message``        - message history (content parts)
 * ``POST /api/session/{id}/prompt``         - queue a user message, start agent
   (returns immediately - "async" in V1 terms)
@@ -179,6 +184,12 @@ class OpenCodeClient:
         if directory:
             body["location"] = {"directory": directory}
         return self._post("/api/session", body).json()["data"]
+
+    def rename_session(self, session_id: str, title: str) -> None:
+        """Rename via ``PATCH /api/session/{id}`` ``{"title": ...}`` - 204,
+        empty body (live probe on 2.6.4; the SSE ``session.renamed`` event
+        follows). ``PUT`` returns 404, PATCH is the only rename verb."""
+        _ = _check(self._client.patch(f"/api/session/{session_id}", json={"title": title}))
 
     def delete_session(self, session_id: str) -> None:
         _ = _check(self._client.delete(f"/api/session/{session_id}"))

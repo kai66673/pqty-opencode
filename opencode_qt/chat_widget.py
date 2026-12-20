@@ -884,6 +884,23 @@ class OpenCodeChatWidget(QWidget):
             self._refresh_ctx()
             self.view.scroll_to_bottom()
 
+    def clear_session(self) -> None:
+        """Detach from the opened session (B9: the host just deleted it on the
+        server): view, combo and the permission/form bars go back to empty."""
+        prev = self._sid
+        if prev is None:
+            return
+        self._sid = None
+        self._store.abort_load(prev)
+        self._controller.set_session(None)
+        self.permissions.set_session(None)
+        self.forms.set_session(None)
+        self._sync_combo(None)
+        self.status_label.setText("")
+        self.state_label.setText("")
+        self.stop_btn.setEnabled(False)
+        self.sessionChanged.emit("")
+
     def _spawn(self, task: _HistoryTask | _ListTask | _PromptTask, handler: object) -> None:
         self._tasks.add(task)
 
@@ -1016,7 +1033,12 @@ class OpenCodeChatWidget(QWidget):
             self._sync_combo(current)
         self.combo.blockSignals(False)
 
-    def _sync_combo(self, session_id: str) -> None:
+    def _sync_combo(self, session_id: str | None) -> None:
+        if session_id is None:  # detached (e.g. the host deleted the session)
+            self.combo.blockSignals(True)
+            self.combo.setCurrentIndex(-1)
+            self.combo.blockSignals(False)
+            return
         for i in range(self.combo.count()):
             if self.combo.itemData(i) == session_id:
                 self.combo.setCurrentIndex(i)

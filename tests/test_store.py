@@ -472,3 +472,39 @@ def test_load_prunes_forms_answered_while_stream_blind(make_store):
     store.load_session("ses_3")
     ids = {f["id"] for f in store.pending_forms("ses_3")}
     assert ids == {"frm_new"}, "stale form pruned, buffered creation protected"
+
+
+# ------------------------------------------------------------ B9: rename/delete
+def test_rename_and_delete_refresh_the_cache_and_signal(make_store) -> None:
+    client = FakeClient()
+    store = make_store(client)
+    store.load_session("ses_1")  # also seeds the session list cache
+    assert {s["id"] for s in store.refresh_session_list()} == {"ses_1", "ses_9"}
+
+    dirtied: list[bool] = []
+    store.sessionListChanged.connect(lambda: dirtied.append(True))
+
+    store.rename_session("ses_9", "renamed!")
+    assert dirtied == [True], "rename must invalidate + announce (SSE may be absent)"
+    ids = {s["id"]: s for s in store.refresh_session_list()}  # refetch (cache was cleared)
+    assert ids["ses_9"]["title"] == "renamed!", "the fake client models the PATCH"
+    assert client.renames == [("ses_9", "renamed!")]
+
+    store.delete_session("ses_1")
+    assert dirtied == [True, True]
+    assert {s["id"] for s in store.refresh_session_list()} == {"ses_9"}
+    assert client.deletions == ["ses_1"]
+
+
+def test_delete_purges_in_memory_session_state(make_store) -> None:
+    client = FakeClient()
+    store = make_store(client)
+    store.load_session("ses_1")
+    assert store.plain_messages("ses_1") != []
+    store._on_raw_event(ev("e1", "session.execution.started", {"sessionID": "ses_1"}))
+    assert store.agent_state("ses_1") is AgentState.RUNNING
+
+    store.delete_session("ses_1")
+    assert store.plain_messages("ses_1") == [], "records of a dead session are dropped"
+    assert store.agent_state("ses_1") is AgentState.IDLE
+    assert store.pending_permissions("ses_1") == []

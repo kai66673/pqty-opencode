@@ -128,6 +128,10 @@ class StoreClient(Protocol):
         directory: str | None = None,
     ) -> dict[str, Any]: ...
 
+    def rename_session(self, session_id: str, title: str, /) -> None: ...
+
+    def delete_session(self, session_id: str, /) -> None: ...
+
     def reply_permission(
         self,
         session_id: str,
@@ -503,6 +507,29 @@ class OpenCodeSessionStore(QObject):
         self._session_cache = None
         self.sessionListChanged.emit()
         return info
+
+    def rename_session(self, session_id: str, title: str) -> None:
+        """Title-only rename (V2 PATCH -> 204). The SSE ``session.renamed``
+        also dirties the list when a worker is attached; the invalidation
+        here covers SSE lag/absence, so the host's list refreshes either way.
+        Records of the session itself are untouched (it keeps existing)."""
+        self._client.rename_session(session_id, title)
+        self._session_cache = None
+        self.sessionListChanged.emit()
+
+    def delete_session(self, session_id: str) -> None:
+        """V2 DELETE -> 204 (``session.deleted`` follows via SSE, like above).
+        All in-memory state for the now-dead session is dropped, so a reused
+        id (server ids are never reused, but hosts may re-load) starts clean."""
+        self._client.delete_session(session_id)
+        _ = self._messages.pop(session_id, None)
+        _ = self._child_list_cache.pop(session_id, None)
+        self._running.discard(session_id)
+        _ = self._permissions.pop(session_id, None)
+        _ = self._forms.pop(session_id, None)
+        _ = self._agent_state.pop(session_id, None)
+        self._session_cache = None
+        self.sessionListChanged.emit()
 
     def pending_permissions(self, session_id: str) -> list[dict[str, Any]]:
         return list(self._permissions.get(session_id, {}).values())

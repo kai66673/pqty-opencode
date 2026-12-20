@@ -924,3 +924,57 @@ end-to-end `test_giant_tail_turn_folds_only_when_execution_goes_idle`
 каких-либо message-событий — проверка подписки agentStateChanged).
 Регресс валидирован `git stash push opencode_qt/`: все четыре теста
 умирают на старом коде.
+
+### 10.20 Сайдбар сессий: поиск, переименование/удаление, память хоста (B9, 2026-12-20)
+
+Демо-хост (референсный пример встраивания) дорастан до полноценного списка
+сессий: поиск по названию, rename/delete (V2-глаголы живьём подтверждены —
+см. api-v2-notes «Управление сессиями»), сортировка по активности,
+запоминание последней сессии и раскладки окон/доков.
+
+Слой данных. `OpenCodeClient.rename_session` (PATCH → 204) в паре с уже
+имевшимся `delete_session`; стор-методы `rename_session`/`delete_session`
+инвалидируют кэш списка и эмитят `sessionListChanged` НЕ дожидаясь SSE
+(`session.renamed`/`session.deleted` приходят следом и делают то же самое —
+дебансер хоста склеивает двойное обновление). DELETE попутно вычищает из
+стора всю память по мёртвой сессии (`_messages`, кэш детей, running,
+permissions, forms, агент-состояние) — идемпотентно и без протечек.
+
+UI дока. Док-вместимость: QLineEdit-поиск (client-side фильтр по заголовку,
+строки рендерятся с штампом активности «10 мин/3 ч/30 д» + tooltip-дата,
+сортировка `time.updated` desc — и на сервере `order=desc` именно по
+updated). Контекстное меню + F2/Del через `eventFilter` (обычные хоткеи
+меню живут только пока меню открыто). Rename — оптимистичный re-label
+строки сразу, авторитет приходит со следующим refresh-списком; при ошибке REST
+старая подпись остаётся. Delete текущей сессии: пересадка на следующую
+видимую строку, а если список опустел — новый публичный
+`OpenCodeChatWidget.clear_session()` (view/combo/permissions/forms
+отвязываются; `_sync_combo(None)` ставит currentIndex −1 с blockSignals —
+иначе −1 прилетит в `_on_combo_pick` как выбор).
+
+QSettings. Единая воронка `chat_app._settings()` (org/app константы
+настроены); closeEvent пишет `ui/geometry` (saveGeometry) +
+`ui/window_state` (saveState — доки включая видимость/сайзы) +
+`last_session`; при старте приоритет запомненной сессии над просто первой
+строкой активности.
+
+Грабли:
+- QSettings кэширует инстансы по org/app на весь процесс, поэтому тесты
+  изолируются autouse-фикстурой conftest: `setDefaultFormat(IniFormat)` +
+  `setPath(IniFormat, UserScope, tmp)` + `clear()` закешированного
+  инстанса на каждый тест (PySide6 в `Scope` не имеет `LocalScope` —
+  только `UserScope`/`SystemScope`);
+- `currentItem()` в стабах типизирован не-опциональным — None без выделения
+  ловится пиright-ignore-комментарием в одном хелпере;
+- фальшивые session-строки в fakes обязаны иметь правдоподобные
+  `time.updated` (epoch-мs): «1970»-метки ломали и сортировку, и ассерты
+  подписей.
+
+Тесты (14 новых): HTTP-глаголы через httpx.MockTransport (test_api.py:
+PATCH-тело/204, 404→OpenCodeAPIError с тегом, DELETE-204); стор-цикл
+rename/delete (инвалидация+сигнал, чистка памяти delete'ом); демо-хост
+(фильтр по поиску, сортировка+штампы+tooltip, rename доходит до сервера и
+строки, cancel rename no-op, delete пересаживает на следующую строку,
+отказ от delete ничего не меняет, удаление последней сессии отвязывает
+виджет, запомненная сессия возобновляется вопреки более активной первой
+строке, юниты `_ago_label`).

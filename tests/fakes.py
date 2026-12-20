@@ -119,6 +119,7 @@ class FakeClient:
         child_sessions=None,
         child_histories=None,
         fetch_delay=0.0,
+        sessions=None,
     ):
         self.history: list[dict[str, Any]] = copy.deepcopy(
             history if history is not None else HISTORY
@@ -131,7 +132,28 @@ class FakeClient:
         self.replies: list[tuple[str, str, str]] = []
         self.created: list[dict[str, Any]] = []
         self.fail_prompt: bool = False  # set True to make prompt POST explode
-        self.extra_sessions: list[dict[str, Any]] = []
+        #: mutable session rows (the V2 list); seeded, deletable, renameable
+        _now_ms = int(time.time() * 1000)
+        self.sessions: list[dict[str, Any]] = copy.deepcopy(
+            sessions
+            if sessions is not None
+            else [
+                # ses_1 is the *most recently active* row: the default demo
+                # ordering (activity desc) must surface it first
+                {
+                    "id": "ses_1",
+                    "title": "one",
+                    "time": {"created": _now_ms - 7_200_000, "updated": _now_ms - 3_600_000},
+                },
+                {
+                    "id": "ses_9",
+                    "title": "nine",
+                    "time": {"created": _now_ms - 200_000_000, "updated": _now_ms - 90_000_000},
+                },
+            ]
+        )
+        self.renames: list[tuple[str, str]] = []
+        self.deletions: list[str] = []
         #: per-session REST call counters (cache-effectiveness tests)
         self.message_calls: dict[str, int] = {}
         self.fetch_delay: float = fetch_delay
@@ -183,8 +205,7 @@ class FakeClient:
         return copy.deepcopy(self.child_sessions.get(sid, []))
 
     def iter_sessions(self, **kwargs: Any) -> Iterator[dict[str, Any]]:
-        base = [{"id": "ses_1", "title": "one"}, {"id": "ses_9", "title": "nine"}]
-        return iter(base + copy.deepcopy(self.extra_sessions))
+        return iter(copy.deepcopy(self.sessions))
 
     # recorded interactions for the interactive widget tests
     def prompt(self, _sid: str, text: str, **kwargs: Any) -> dict[str, Any]:
@@ -200,8 +221,18 @@ class FakeClient:
     def create_session(self, **kwargs: Any) -> dict[str, Any]:
         self.created.append(kwargs)
         info = {"id": f"ses_new{len(self.created)}", "title": kwargs.get("title") or ""}
-        self.extra_sessions.append(info)
+        self.sessions.append(info)
         return info
+
+    def rename_session(self, sid: str, title: str) -> None:
+        self.renames.append((sid, title))
+        for row in self.sessions:
+            if row.get("id") == sid:
+                row["title"] = title
+
+    def delete_session(self, sid: str) -> None:
+        self.deletions.append(sid)
+        self.sessions = [row for row in self.sessions if row.get("id") != sid]
 
     def reply_permission(
         self, sid: str, request_id: str, decision: str, message: str | None = None
