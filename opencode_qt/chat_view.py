@@ -93,6 +93,16 @@ class ChatListView(QListView):
         _ = bar.rangeChanged.connect(self._on_range_changed)
         # model() is set above; stubs type it non-None, the guard is noise
         _ = self.model().rowsInserted.connect(self._on_rows_inserted)
+        # C10: the delegate's layout cache must cover the live working set -
+        # a budget below the row count makes the LRU evict layouts QListView
+        # is about to ask for again (thrash + resize storms). Just re-aim the
+        # budget on model shape changes: layouts made dead by a session
+        # switch or a re-keyed card are never touched again, so LRU eviction
+        # flushes them on its own - no O(cache) garbage sweep on the UI thread.
+        _ = self.model().modelReset.connect(self._sync_cache_budget)
+        _ = self.model().rowsInserted.connect(self._sync_cache_budget)
+        _ = self.model().rowsRemoved.connect(self._sync_cache_budget)
+        self._sync_cache_budget()
         # empty-area presses still reach the view; presses INSIDE cards are
         # consumed by the delegate (see ChatListView.eventFilter for unpinning)
         _ = self.pressed.connect(lambda _i: self._set_pinned(False))  # pyright: ignore[reportUnknownLambdaType]
@@ -114,6 +124,11 @@ class ChatListView(QListView):
         self._pinned = pinned
         if pinned:
             self._new_below = 0
+
+    def _sync_cache_budget(self, *_: Any) -> None:
+        """Re-aim the delegate's layout-cache budget at the model (C10)."""
+        rows = getattr(self.model(), "_rows", [])
+        self._delegate.set_layout_budget(len(rows))
 
     def _on_rows_inserted(self, _parent: QModelIndex, first: int, last: int) -> None:
         pinned = self._pinned and self._is_pinned()

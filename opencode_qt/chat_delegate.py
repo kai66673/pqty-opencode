@@ -73,7 +73,18 @@ from PySide6.QtWidgets import (
 from .cards import BlockKind, BlockNode, MessageCard, parse_file_href
 from .chat_model import CardRole, RevisionRole, iter_blocks
 
+#: Floor for the delegate's layout cache. The real budget is dynamic
+#: (set_layout_budget): one QListView row must keep exactly one live layout
+#: or QListView and the delegate disagree on row geometry. Measured on the
+#: 656-card real session (C10 bench): a full working set costs ~0.2 MB and
+#: the flat 200 limit thrashed (69% of an up-scroll rebuilt layouts that
+#: existed moments ago) and nuked the whole set on every resize.
 CACHE_LIMIT = 200
+#: dynamic budget = max(CACHE_LIMIT, rows * this) capped below (layouts cost
+#: ~0.3 KiB each: 40000 entries ≈ 15 MB worst case - still cheaper than the
+#: 2.7 s of rebuilds a thrashing cache caused on resizes)
+CACHE_BUDGET_FACTOR = 2
+CACHE_BUDGET_CAP = 40000
 #: env-gated press tracing (OPENCODE_QT_DEBUG=1)
 _DEBUG_PRESS = bool(os.environ.get("OPENCODE_QT_DEBUG"))
 #: hard ceiling for one card's layout height. QListView (TopToBottom flow)
@@ -274,12 +285,30 @@ _COLOR_SPAN_RE = re.compile(r'<span style="[^"]*?color:\s*(#[0-9A-Fa-f]{3,8})[^"
 _BARE_SPAN_RE = re.compile(r"<span([^>]*)>")
 
 
+#: md->Qt-HTML memo ((text, dark) -> html). One real session re-runs the
+#: markdown pipeline on the SAME block text again on every width revalidation
+#: (resize), fold toggle and revisited layout miss (C10 profile: markdown was
+#: ~40% of a cold layout pass). Block text is immutable once built, so the
+#: memo never goes stale; bounded like the layout cache (a full real session's
+#: distinct texts cost single-digit MB).
+_MD_HTML_CACHE: OrderedDict[tuple[str, bool], str] = OrderedDict()
+_MD_HTML_LIMIT = 4000
+
+
 def markdown_to_qthtml(text: str, dark: bool = False) -> str:
     """markdown -> Qt rich-text subset (inline Pygments colors as <font>)."""
+    key = (text, dark)
+    hit = _MD_HTML_CACHE.get(key)
+    if hit is not None:
+        _MD_HTML_CACHE.move_to_end(key)
+        return hit
     md = _markdown_for(dark)
     _ = md.reset()
     body = _spans_to_fonts(md.convert(text))
     body = body.replace("<pre", '<pre style="font-family:monospace; white-space:pre-wrap"')
+    _MD_HTML_CACHE[key] = body
+    while len(_MD_HTML_CACHE) > _MD_HTML_LIMIT:
+        _ = _MD_HTML_CACHE.popitem(last=False)
     return body
 
 
@@ -460,6 +489,7 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         self._base_dir: str | None = None
         # (card id, revision, layout width, dark palette flag)
         self._cache: OrderedDict[tuple[str, int, int, bool], _Layout] = OrderedDict()
+        self._budget: int = CACHE_LIMIT
         self._base: QFont | None = None
         self._mono: QFont | None = None
         self._small: QFont | None = None
@@ -471,6 +501,33 @@ class RecursiveCardDelegate(QStyledItemDelegate):
     def clear_cache(self) -> None:
         """Drop all layouts (call before re-flowing after a width change)."""
         self._cache.clear()
+
+    def set_layout_budget(self, n_rows: int) -> None:
+        """Size the layout cache to the row count (C10).
+
+        QListView asks for sizeHint/paint per row all over the place; when the
+        cache is smaller than the model, the LRU evicts layouts for rows that
+        are about to be asked again - a scroll sweep re-measures the whole
+        session (measured: 69% re-layout on the return sweep, 656 cards). The
+        budget grows with the model instead: 2 slots per row (headroom for a
+        fold toggle or a revision bump), floor CACHE_LIMIT, hard cap so a
+        pathological session still costs a bounded amount of memory.
+
+        Entries made dead by a session switch or a re-keyed card are never
+        touched again, so ordinary LRU order flushes them once the new
+        session's layouts start filling the budget - no O(cache) garbage sweep
+        on the UI thread; only an actual budget shrink trims immediately.
+        """
+        self._budget = max(CACHE_LIMIT, min(CACHE_BUDGET_CAP, max(1, n_rows) * CACHE_BUDGET_FACTOR))
+        while len(self._cache) > self._budget:
+            _ = self._cache.popitem(last=False)
+
+    # -- cache introspection (view budget wiring, bench, tests) ----------------
+    def cache_size(self) -> int:
+        return len(self._cache)
+
+    def cache_budget(self) -> int:
+        return self._budget
 
     def set_on_toggle(self, callback: Callable[[str], None] | None) -> None:
         self._on_toggle = callback
@@ -531,12 +588,21 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             return None
         width = self._effective_width(option)
         dark = self._is_dark(option)
-        key = (card.id, int(index.data(RevisionRole) or 0), width, dark)
+        rev = int(index.data(RevisionRole) or 0)
+        key = (card.id, rev, width, dark)
         lay = self._cache.get(key)
         if lay is None:
             lay = self._build_layout(card, option, width)
+            # a revision bump or fold toggle re-keys the card: the layout for
+            # its previous revision is unreachable now - reclaim it at once
+            # (keeps long streaming turns from flooding the budget with dead
+            # per-token revisions). Targeted del: rebuilding the whole
+            # OrderedDict per build would cost the full cache per token.
+            doomed = [k for k in self._cache if k[0] == card.id and k[1] != rev]
+            for k in doomed:
+                del self._cache[k]
             self._cache[key] = lay
-            while len(self._cache) > CACHE_LIMIT:
+            while len(self._cache) > self._budget:
                 _ = self._cache.popitem(last=False)
         else:
             self._cache.move_to_end(key)

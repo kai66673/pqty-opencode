@@ -7,6 +7,7 @@ layout cache + hit testing, copy/hover, resize relayout, html helpers."""
 
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fakes import CHILD_HISTORY, CHILD_SESSION, FakeClient, ev
@@ -20,9 +21,16 @@ from opencode_qt import (
     ChatController,
     ChatListView,
     OpenCodeSessionStore,
+    chat_delegate,
     iter_blocks,
 )
-from opencode_qt.chat_delegate import diff_to_qthtml, escaped_pre, markdown_to_qthtml
+from opencode_qt.chat_delegate import (
+    _MD_HTML_LIMIT,
+    CACHE_LIMIT,
+    diff_to_qthtml,
+    escaped_pre,
+    markdown_to_qthtml,
+)
 from opencode_qt.chat_model import CardRole, RevisionRole
 
 
@@ -2015,3 +2023,131 @@ def test_question_block_painting_marks_the_answer(qapp: QApplication) -> None:
     html = doc.toHtml()
     assert "#3fb950" in html or "#1a7f37" in html, "the chosen option paints green"
     assert "One" in html  # the unchosen option line is still there
+
+
+# ---------------------------------------------------- C10: layout-cache budget
+def test_budget_scales_with_rows(rig: Rig) -> None:
+    """The delegate's cache must cover the live working set: a budget below
+    the row count is what made 656-card sessions thrash (C10 bench)."""
+    delegate = rig.view.delegate
+    n = rig.model.rowCount()
+    assert n > 0
+    assert delegate.cache_budget() >= 2 * n
+    assert delegate.cache_budget() >= CACHE_LIMIT  # floor respected too
+
+
+def test_up_scroll_never_rebuilds(rig: Rig) -> None:
+    """Monotone down then up over all rows: with a row-sized budget the return
+    sweep must be a pure cache hit (measured thrash was 69% before C10)."""
+    delegate = rig.view.delegate
+    opt = rig.option_for(0)
+    for row in range(rig.model.rowCount()):
+        delegate.layout_for(rig.model.index(row), opt)
+    n_before = len(delegate._cache)
+    for row in range(rig.model.rowCount() - 1, -1, -1):
+        assert delegate.layout_for(rig.model.index(row), opt) is not None
+    assert len(delegate._cache) == n_before
+
+
+def test_revision_bump_reclaims_old_layout(rig: Rig) -> None:
+    """A re-keyed card must not leave its previous revision squatting in the
+    budget - long streaming turns re-key per token. (Revisions are content
+    hashes, so start from the model's current value, not 0.)"""
+    delegate = rig.view.delegate
+    card = rig.model.index(1).data(CardRole)
+    rev0 = rig.model.revision_of(card.id)
+    idx = rig.model.index(1)
+    delegate.sizeHint(rig.option_for(1), idx)
+    assert any(k[0] == card.id and k[1] == rev0 for k in delegate._cache)
+    rig.model._revisions[card.id] = rev0 + 1
+    delegate.sizeHint(rig.option_for(1), idx)
+    keys = [k for k in delegate._cache if k[0] == card.id]
+    assert keys and all(k[1] == rev0 + 1 for k in keys), "old-revision entry reclaimed"
+
+
+def test_budget_shrink_trims_immediately(rig: Rig) -> None:
+    """An actual budget shrink trims the coldest entries at once (dead-weight
+    bookkeeping), never the hot end. Fake tail entries make the over-budget
+    state reachable: the production floor (200) sits above small-model
+    caches, so real trims only bite on big sessions."""
+    delegate = rig.view.delegate
+    delegate.clear_cache()
+    hot = delegate.layout_for(rig.model.index(1), rig.option_for(1))
+    assert hot is not None
+    for i in range(CACHE_LIMIT + 5):  # coldest: inserted first, never touched
+        delegate._cache[(f"ghost{i}", 0, 722, True)] = hot
+    assert delegate.layout_for(rig.model.index(1), rig.option_for(1)) is hot  # touch: hot end
+    delegate.set_layout_budget(1)  # floor 200: trims everything colder
+    assert delegate.cache_size() == CACHE_LIMIT
+    assert delegate.layout_for(rig.model.index(1), rig.option_for(1)) is hot
+    assert len(delegate._cache) == CACHE_LIMIT
+
+
+def test_lru_flushes_dead_entries_naturally(rig: Rig) -> None:
+    """No O(cache) garbage sweep needed: entries nobody asks for again fall out
+    of the budget in LRU order while the new working set fills in."""
+    delegate = rig.view.delegate
+    delegate.clear_cache()
+    delegate._budget = 1
+    seen: list[Any] = []
+    for row in range(rig.model.rowCount()):
+        seen.append(delegate.layout_for(rig.model.index(row), rig.option_for(row)))
+    assert delegate.cache_size() == 1
+    assert seen[-1] is not None
+    # the surviving entry is the LAST touched one (dead ones flushed themselves)
+    survivor = next(iter(delegate._cache.values()))
+    assert survivor is seen[-1]
+
+
+def test_budget_shrink_evicts_cold_not_hot(rig: Rig) -> None:
+    delegate = rig.view.delegate
+    n = rig.model.rowCount()
+    assert n >= 2
+    # force an over-budget state from scratch (the floor makes normal wiring
+    # unable to exceed the budget): rebuild the cold end first, hot last
+    delegate.clear_cache()
+    delegate._budget = 1
+    for row in range(n):
+        assert delegate.layout_for(rig.model.index(row), rig.option_for(row)) is not None
+        assert delegate.cache_size() <= 1, "eviction keeps pace on every insert"
+    kept = list(delegate._cache.values())
+    last = delegate.layout_for(rig.model.index(n - 1), rig.option_for(n - 1))
+    assert last in kept, "the most recent layout survives"
+
+
+def test_md_html_memo_skips_reconversion() -> None:
+    """The same block text re-converted per width/fold miss was ~40% of a cold
+    layout pass (C10 profile); the memo must collapse repeats. The marker text
+    is unique (immune to cache warmth from earlier tests) and carries fenced
+    code so the palette actually changes the output."""
+    marker = "унікальний-c10-marker\n```python\nx = 42  # унікальний-c10-marker\n```"
+    real = chat_delegate._markdown_for
+    calls: list[int] = []
+
+    def counting(dark: bool) -> Any:
+        md = real(dark)
+        orig = md.convert
+
+        def convert(source: str) -> str:
+            calls.append(1)
+            return orig(source)
+
+        md.convert = convert  # type: ignore[method-assign]
+        return md
+
+    with patch.object(chat_delegate, "_markdown_for", counting):
+        first = markdown_to_qthtml(marker, False)
+        second = markdown_to_qthtml(marker, False)
+        dark_html = markdown_to_qthtml(marker, True)
+    assert first == second
+    assert len(calls) == 2, "light once + dark once; the repeat came from the memo"
+    assert dark_html != first, "the palette is part of the memo key"
+
+
+def test_md_html_memo_stays_bounded() -> None:
+    memo = chat_delegate._MD_HTML_CACHE
+    n0 = len(memo)
+    for i in range(_MD_HTML_LIMIT + 50):
+        _ = markdown_to_qthtml(f"bounded-{i}", False)
+    assert len(memo) <= _MD_HTML_LIMIT
+    assert len(memo) >= n0  # sanity: work actually happened
