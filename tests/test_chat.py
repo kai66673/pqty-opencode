@@ -1595,6 +1595,49 @@ def test_no_stray_angle_bracket_in_highlighted_text() -> None:
     assert doc2.toPlainText().strip() == "x = 1"
 
 
+def test_shell_body_non_ascii_survives_verbatim(qapp: QApplication) -> None:
+    """The shell body renders command + output VERBATIM: Cyrillic/em-dash/«»
+    in the command pass through the bash-Pygments + span->font pipeline and
+    `cat -A`-style byte escapes (M-PM-2 = raw UTF-8 by design) in the output
+    are displayed as-is - the widget never re-encodes tool output."""
+    command = (
+        "sed -n '199,206p' ROADMAP.md | cat -A\n"
+        'git commit -m "feat: C19 — контекстное меню (правый клик)"'
+    )
+    output = (
+        "M-PM-2M-QM-^KM-QM-^@M-PM->M-PM-=M-PM-5M-PM-:M-QM-^B «контекстное» — меню\n"
+        "19. **Контекстное меню — сделано (C19):** состав действий по"
+    )
+    hist: list[dict[str, Any]] = [
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 20},
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "t1",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": command},
+                        "content": [{"type": "text", "text": output}],
+                        "metadata": {},
+                    },
+                }
+            ],
+        }
+    ]
+    rig = Rig(qapp, history=hist)
+    rig.controller.toggle_collapse("msg_a1#0")
+    rig.controller.sync_now()
+    block = rig.controller.find_block("msg_a1#0")
+    assert block is not None and block.text == f"$ {command}\n{output}"
+    doc, _pairs = rig.view.delegate._make_doc(block, rig.option_for(0))
+    assert doc.toPlainText() == f"$ {command}\n{output}"
+
+
 # ----------------------------------------------------------- context menu (C19)
 def _menu_map(menu: QMenu) -> dict[str, bool]:
     return {a.text(): a.isEnabled() for a in menu.actions()}

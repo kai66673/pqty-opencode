@@ -59,3 +59,21 @@
   name, source:{type:inline|uri, uri}}]` - `normalize_raw` уже складывает их в
   `MessageRecord.attachments["files"]`.
 - `agents`/`skills` - массивы `{name, mention?}` (@-упоминания, отдельный field).
+
+## Tool-result: state.content[] против state.output (замерено живьём 2026-12-20)
+
+Жалоба пользователя на «кракозябры» в shell-блоке (`M-PM-2M-QM-^K…`) оказалась
+корректным выводом самой команды: это `cat -A`, который UTF-8 байты кириллицы
+намеренно печатает побайтовыми escape-нотациями. Виджет показывает вывод
+инструмента дословно; регресс наverbatim-проходимость не-ASCII (кириллица,
+«», em-dash, многострочная команда git commit + cat-A-вывод) через
+Pygments/span→font — test_shell_body_non_ascii_survives_verbatim.
+
+Форма результата в живой сессии (925 сообщений): у ВСЕХ completed-тулов
+результат лежит в `state.content[]` (TextPart-ы), а `state["output"]` —
+пустая строка (644/645 completed shell; у edit в output пустой, но есть
+`state.metadata.files[].patch`, см. C18). SSE-`tool_result` такой же:
+store забирает `data.content`. Тем не менее V2-типы объявляют `output: string`,
+поэтому нормализатор (`tool_segment_from_raw`) предпочитает `content[]`, но
+падает на `output`, если `content` отсутствует — вывод тула не должен теряться
+молча (тесты test_tool_output_string_fallback / test_tool_output_content_wins_over_string).

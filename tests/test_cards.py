@@ -530,3 +530,47 @@ def test_search_title_uses_pattern() -> None:
     )
     tool = next(b for b in build_cards([msg])[0].blocks if b.kind is BlockKind.TOOL)
     assert tool.title == "grep: TODO  in /src"
+
+
+def test_tool_output_string_fallback():
+    """state.content[] is the canonical V2 result carrier (measured on real
+    history), but state.output is still declared in the types: a variant that
+    sets only the string must not silently lose the tool output."""
+    msg = _assistant(
+        "msg_a9",
+        [
+            {
+                "type": "tool",
+                "id": "t9",
+                "name": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "cat -A file"},
+                    "output": "M-PM-2M-QM-^KM-QM-^@ raw bytes",
+                },
+            }
+        ],
+    )
+    tool = next(b for b in build_cards([msg])[0].blocks if b.kind is BlockKind.TOOL)
+    assert "$ cat -A file" in tool.text and "M-PM-2M-QM-^KM-QM-^@ raw bytes" in tool.text
+
+
+def test_tool_output_content_wins_over_string():
+    msg = _assistant(
+        "msg_a9",
+        [
+            {
+                "type": "tool",
+                "id": "t9",
+                "name": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "ls"},
+                    "content": [{"type": "text", "text": "canon"}],
+                    "output": "shadow",
+                },
+            }
+        ],
+    )
+    tool = next(b for b in build_cards([msg])[0].blocks if b.kind is BlockKind.TOOL)
+    assert "canon" in tool.text and "shadow" not in tool.text

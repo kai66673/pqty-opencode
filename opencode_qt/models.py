@@ -189,7 +189,16 @@ def tool_segment_from_raw(item: dict[str, Any]) -> ContentSegment:
         input_raw=json.dumps(state.get("input"), ensure_ascii=False)
         if state.get("input") is not None
         else "",
-        output_items=state.get("content") or [],
+        # canonical result carrier in V2 is state.content[] (measured 644/645
+        # real completed tools; state.output string is always empty there but
+        # declared in the types) - fall back to it when a server variant sets
+        # only the string, so tool output can never silently vanish
+        output_items=(state.get("content") or [])
+        or (
+            [{"type": "text", "text": state["output"]}]
+            if isinstance(state.get("output"), str) and state["output"]
+            else []
+        ),
         meta=state.get("metadata") or {},
         executed=item.get("executed"),
         full=True,
