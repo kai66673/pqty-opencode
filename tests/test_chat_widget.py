@@ -257,6 +257,19 @@ class _CtxProvider:
         return []
 
 
+class _NoFileProvider:
+    """Host with context enabled but nothing open: no chips would be built."""
+
+    def current_file(self) -> str | None:
+        return None
+
+    def selection(self) -> ContextSelection | None:
+        return None
+
+    def diagnostics(self) -> list[ContextDiagnostic]:
+        return []
+
+
 def _chips(widget: OpenCodeChatWidget) -> list[QToolButton]:
     """Provider chips only: checkable toggle buttons in the strip (the 📎
     picker, the ✕ on user chips and "очистить" are not checkable)."""
@@ -1148,6 +1161,23 @@ def test_attach_picker_button_is_exposed(tmp_path: Path, wrig: WRig) -> None:
     btn = _attach_btn(wrig.widget)
     assert btn.accessibleName() == "attach-files"
     assert btn.toolTip(), "the picker needs a tooltip"
+
+
+def test_strip_opens_for_picker_with_a_provider(tmp_path: Path, wrig: WRig) -> None:
+    """A host that provides context but has nothing attached right now (empty
+    file dock) must still reach the 📎 button by click - the strip opens for
+    the picker; without a provider and with an empty draft it stays hidden."""
+    f = tmp_path / "later.py"
+    _ = f.write_text("x\n", encoding="utf-8")
+    wrig.open()
+    wrig.widget.set_context_provider(_NoFileProvider())  # provider on, nothing open
+    assert wrig.wait_until(lambda: wrig.widget.chips_bar.isVisible()), (
+        "strip must open for the picker, not only for chips"
+    )
+    assert _attach_btn(wrig.widget).isVisible()
+    assert _chips(wrig.widget) == [] and _close_btns(wrig.widget) == []
+    wrig.widget.attach_files([str(f)])
+    assert len(_close_btns(wrig.widget)) == 1
 
 
 def test_clear_button_drops_the_whole_draft(tmp_path: Path, wrig: WRig) -> None:
