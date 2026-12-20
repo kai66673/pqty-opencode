@@ -631,6 +631,34 @@ def test_card_fold_digest_skips_satellites():
     assert turn.collapsed and turn.summary.split("  ·  ")[0] == "6 commands"
 
 
+def test_card_fold_skips_live_tail_turn_gap():
+    # flicker regression (user report): BETWEEN two messages of the running
+    # turn every block reads completed and no streaming flag is set; the
+    # mapper must not mistake that gap for the end of the turn and pre-fold
+    # the card the user is watching (turn_live = session is still executing)
+    def giant(mid: str) -> dict[str, Any]:
+        return _assistant(mid, [_tool(f"t{i}", "bash") for i in range(6)])
+
+    history = [_user("msg_u1"), giant("msg_a1"), _user("msg_u2"), giant("msg_a2")]
+    running = build_cards(history, turn_live=True)
+    assert running[1].collapsed, "turn_live marks only the TAIL turn: older finished turns fold"
+    assert not running[3].collapsed, "gap state of the live tail turn must never pre-fold"
+    idle_cards = build_cards(history)
+    assert idle_cards[3].collapsed, "the same history on an idle session folds as before"
+
+
+def test_activity_group_open_on_live_tail_gap():
+    # second flicker layer: a run whose children all happen to be finished in
+    # the gap must not group-fold either - the next message would re-open it
+    run = _assistant(content=[_tool(f"t{i}", "bash") for i in range(6)])
+    folded = build_cards([run])[0].blocks[0]
+    assert folded.kind is BlockKind.ACTIVITY and folded.collapsed, "finished runs still group-fold"
+    live = build_cards([run], turn_live=True)[0].blocks[0]
+    assert live.kind is BlockKind.ACTIVITY and not live.collapsed, (
+        "the executing turn keeps its activity group open across the gap"
+    )
+
+
 # ------------------------------------------------------- questions (C21)
 _Q_ONE: dict[str, Any] = {
     "header": "P3",

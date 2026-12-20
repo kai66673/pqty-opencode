@@ -25,6 +25,7 @@ and the view drives the context-menu batch operations (:meth:`set_collapsed_subt
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer
@@ -32,6 +33,9 @@ from PySide6.QtCore import QObject, QTimer
 from .cards import BlockKind, BlockNode, MessageCard
 from .chat_model import CardListModel, iter_blocks
 from .store import OpenCodeSessionStore
+
+#: module diagnostics logger (see opencode_qt.setup_logging)
+logger = logging.getLogger(__name__)
 
 REFRESH_DEBOUNCE_MS = 70
 
@@ -99,6 +103,10 @@ class ChatController(QObject):
         _ = store.historyLoaded.connect(self._on_history)
         _ = store.permissionAsked.connect(self._on_permission_asked)
         _ = store.permissionResolved.connect(self._on_permission_resolved)
+        # agent-state transitions move the mapper's turn_live exemption: the
+        # final card fold of a giant turn lands exactly when the execution
+        # goes idle (and unfolds again if the session catches a new run)
+        _ = store.agentStateChanged.connect(self._on_agent_state)
 
     # -- session management ---------------------------------------------------
     @property
@@ -152,6 +160,10 @@ class ChatController(QObject):
     def _on_permission_resolved(self, _sid: str, _rid: str) -> None:
         self.schedule()
 
+    def _on_agent_state(self, sid: str, _state: str) -> None:
+        if sid == self._session_id or sid in self._child_sids:
+            self.schedule()
+
     # -- rebuild + diff ---------------------------------------------------------
     def _rebuild(self) -> list[MessageCard]:
         assert self._session_id is not None
@@ -198,6 +210,18 @@ class ChatController(QObject):
             mapper_pref = card.collapsed
             known = self._card_defaults.get(card.id)
             if known is None or known != mapper_pref:
+                if known is not None and logger.isEnabledFor(logging.DEBUG):
+                    # live anti-flicker probe: any mid-run flip of the mapper
+                    # fold preference shows up here (should only happen when
+                    # the execution genuinely crosses the idle boundary)
+                    logger.debug(
+                        "[fold-dbg] card=%s mapper pref %s->%s override=%s state=%s",
+                        card.id,
+                        known,
+                        mapper_pref,
+                        self._card_overrides.get(card.id),
+                        self._store.agent_state(self._session_id or "").value,
+                    )
                 self._card_defaults[card.id] = mapper_pref
                 _ = self._card_overrides.pop(card.id, None)
             card.collapsed = self._card_overrides.get(card.id, mapper_pref)

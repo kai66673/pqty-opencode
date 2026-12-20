@@ -158,6 +158,7 @@ def build_cards(
     messages: Iterable[dict[str, Any]],
     *,
     children_by_tool: dict[str, list[MessageCard]] | None = None,
+    turn_live: bool = False,
 ) -> list[MessageCard]:
     """Group normalized messages into cards.
 
@@ -167,6 +168,15 @@ def build_cards(
 
     ``children_by_tool`` maps a parent tool-call id to pre-built child-session
     cards (subagent sessions), producing nested SUBAGENT blocks.
+
+    ``turn_live`` says the session is still running right now: the TAIL
+    assistant turn then stays exempt from the mapper's auto-fold. Between two
+    messages of one turn (step_ended fired, next step_started not yet) every
+    block reads completed and no streaming flag is set - the fold rules would
+    mistake that gap for a finished turn and collapse the card the user is
+    watching, re-expanding it when the next message lands: the live-turn
+    collapse/expand flicker (user report). The final fold still comes, exactly
+    once, when the execution truly ends (agent state back to idle).
     """
     cards: list[MessageCard] = []
     current: MessageCard | None = None
@@ -188,9 +198,15 @@ def build_cards(
         else:
             current = None
             cards.append(_simple_card(msg))
+    if turn_live:
+        # everything after the LAST user message is the turn in flight
+        cut = max((i for i, c in enumerate(cards) if c.role == "user"), default=-1)
+        for card in cards[cut + 1 :]:
+            if card.role == "assistant":
+                card.meta["turn_live"] = True
     for card in cards:
         if card.role == "assistant":
-            card.blocks = _group_activity_runs(card.blocks)
+            card.blocks = _group_activity_runs(card.blocks, bool(card.meta.get("turn_live")))
             _fold_summary(card)
     return cards
 
@@ -352,8 +368,14 @@ def _activity_bucket(tool_name: str) -> str:
     return "tool"
 
 
-def _group_activity_runs(blocks: list[BlockNode]) -> list[BlockNode]:
-    """Wrap each groupable run (>= MIN_GROUP_UNITS units) in one ACTIVITY node."""
+def _group_activity_runs(blocks: list[BlockNode], turn_live: bool = False) -> list[BlockNode]:
+    """Wrap each groupable run (>= MIN_GROUP_UNITS units) in one ACTIVITY node.
+
+    ``turn_live`` (the tail turn of a still-executing session): a run whose
+    every child happens to be finished is NOT a finished run then - the turn
+    goes on with the next message, and folding the group now means re-opening
+    it when that next tool starts: part of the live-turn flicker (user report).
+    """
     out: list[BlockNode] = []
     run: list[BlockNode] = []
 
@@ -364,7 +386,7 @@ def _group_activity_runs(blocks: list[BlockNode]) -> list[BlockNode]:
             if b.kind in (BlockKind.TOOL, BlockKind.REASONING)  # DIFF/SUBAGENT ride along
         )
         if units >= MIN_GROUP_UNITS:
-            out.append(_activity_block(run))
+            out.append(_activity_block(run, turn_live))
         else:
             out.extend(run)
         run.clear()
@@ -387,10 +409,13 @@ def _bucket_label(counts: dict[str, int]) -> str:
     )
 
 
-def _activity_block(run: list[BlockNode]) -> BlockNode:
+def _activity_block(run: list[BlockNode], turn_live: bool = False) -> BlockNode:
     """One collapsed summary for a finished run; expanded while any child is
     running or errored (B7 rule: live/failing work stays visible). Counts
-    mirror the TUI: finished units only, running ones ride the status."""
+    mirror the TUI: finished units only, running ones ride the status.
+    ``turn_live`` keeps the group open on the all-finished GAP between two
+    messages of a still-executing turn (live-turn flicker, user report).
+    NB: not called ``live`` - that name is the per-child flag in the loop."""
     counts: dict[str, int] = dict.fromkeys(_ACTIVITY_BUCKETS, 0)
     running = errored = 0
     busy_noun = ""
@@ -425,7 +450,7 @@ def _activity_block(run: list[BlockNode]) -> BlockNode:
         kind=BlockKind.ACTIVITY,
         title=label + ("  ⋯" if running else ""),
         status=status,
-        collapsed=not (running or errored),
+        collapsed=not (running or errored) and not turn_live,
         clickable=True,
         children=list(run),
         refs={"group": "activity"},
@@ -510,6 +535,11 @@ def _fold_summary(card: MessageCard) -> None:
         and not errored
         and not card.meta.get("streaming")
         and not card.meta.get("error")
+        # the tail turn of a session that is still executing (agent state not
+        # idle): between two of its messages nothing streams and everything
+        # reads completed - a false "turn is over"; folding here is the
+        # live-turn flicker the user reported
+        and not card.meta.get("turn_live")
     )
 
 

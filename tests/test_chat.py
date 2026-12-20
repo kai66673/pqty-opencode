@@ -2236,3 +2236,72 @@ def test_offscreen_rows_self_heal_when_scrolled_into_view(qapp: QApplication) ->
     card = rig.model.index(n - 1).data(CardRole)
     widths = {k[2] for k in delegate._cache if k[0] == card.id}
     assert widths == {canonical}, "stale-width entries must be reclaimed on rebuild"
+
+
+# ------------------------------------------------- live-turn fold flicker (user report)
+def test_giant_tail_turn_folds_only_when_execution_goes_idle(qapp: QApplication) -> None:
+    """End-to-end anti-flicker: while the session runs, the expanded giant
+    tail card must never fold/unfold between messages; the mapper's final
+    fold lands exactly once, on the agent going idle - which arrives WITHOUT
+    any message event, so only the controller's agentStateChanged wiring can
+    deliver it to the model."""
+    from opencode_qt.cards import MessageCard
+
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "tool",
+            "id": f"call_{i}",
+            "name": "bash",
+            "executed": True,
+            "state": {
+                "status": "completed",
+                "input": {"command": f"ls {i}"},
+                "content": [{"type": "text", "text": "ok"}],
+                "metadata": {},
+            },
+        }
+        for i in range(6)
+    ]
+    rig = Rig(
+        qapp,
+        history=[
+            {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+            {
+                "id": "msg_a1",
+                "type": "assistant",
+                "agent": "build",
+                "model": {"providerID": "p", "id": "m"},
+                "finish": "stop",
+                "time": {"created": 20},
+                "content": tools,
+            },
+        ],
+    )
+
+    def turn() -> MessageCard:
+        return next(c for c in rig.model.cards() if c.role == "assistant")
+
+    settle = 200  # 70 ms refresh debounce + margin
+    assert turn().collapsed, "idle load: a finished giant turn folds (C20)"
+
+    rig.store._on_raw_event(ev("e1", "session.execution.started", {"sessionID": "ses_1"}))
+    QTest.qWait(settle)
+    assert not turn().collapsed, "a running session must re-open the tail turn"
+
+    # the reported flicker dance: a message lands, streams, ENDS (all blocks
+    # completed, no streaming flag) - that gap must NOT pre-fold the card
+    rig.store._on_raw_event(
+        ev("e2", "session.step.started", {"sessionID": "ses_1", "assistantMessageID": "msg_a2"})
+    )
+    QTest.qWait(settle)
+    rig.store._on_raw_event(
+        ev("e3", "session.step.ended", {"sessionID": "ses_1", "assistantMessageID": "msg_a2"})
+    )
+    QTest.qWait(settle)
+    assert not turn().collapsed, "the fold/expand dance between messages must not happen"
+
+    # execution over: the fold arrives exactly once - note NO messageChanged
+    # accompanies execution.succeeded (the store only flips agent state)
+    rig.store._on_raw_event(ev("e4", "session.execution.succeeded", {"sessionID": "ses_1"}))
+    QTest.qWait(settle)
+    assert turn().collapsed, "final fold lands when the session goes idle"

@@ -474,11 +474,21 @@ class OpenCodeSessionStore(QObject):
         include_children: bool = False,
         child_match: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
     ) -> list[MessageCard]:
-        """Convenience: build the ``MessageCard`` list for a session."""
+        """Convenience: build the ``MessageCard`` list for a session.
+
+        ``turn_live``: while the agent is NOT idle (running / waiting for a
+        permission / waiting for a form answer) the tail turn is still in
+        flight - the mapper keeps it out of the C20 auto-fold (live-turn
+        flicker, user report).
+        """
         from .cards import build_cards  # late import avoids a cycle
 
         children = self._collect_child_cards(session_id, child_match) if include_children else None
-        return build_cards(self.plain_messages(session_id), children_by_tool=children)
+        return build_cards(
+            self.plain_messages(session_id),
+            children_by_tool=children,
+            turn_live=self.agent_state(session_id) is not AgentState.IDLE,
+        )
 
     # ------------------------------------------------------------ actions
     def send_prompt(self, session_id: str, text: str, **kwargs: Any) -> dict[str, Any]:

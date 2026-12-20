@@ -66,7 +66,7 @@ uv run opencode-chat --managed             # поднять свой `opencode s
 ## Тесты, линтинг, типы
 
 ```bash
-uv run pytest              # 219 юнит- + offscreen GUI/E2E-тестов (сервер не нужен);
+uv run pytest              # 223 юнит- + offscreen GUI/E2E-тестов (сервер не нужен);
                            # порядок случайный (pytest-randomly), локально воспроизводится:
                            # --randomly-seed=last (уже в addopts)
 uv run ruff check .        # линтер (конфиг в pyproject.toml)

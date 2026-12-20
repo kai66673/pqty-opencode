@@ -158,6 +158,57 @@ def test_agent_state_machine_and_permissions(make_store):
     assert store.agent_state("ses_3") == AgentState.IDLE
 
 
+def test_live_turn_folds_only_at_execution_end(make_store):
+    """Live-turn flicker (user report): while the session executes, the giant
+    tail turn must never flip its mapper fold between messages - the "all
+    completed, nothing streaming" gap is NOT the turn ending. The C20 fold
+    arrives exactly once, when the execution is really over."""
+    giant = {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "finish": "stop",  # the messages are TRULY finished: turn_live is the only guard
+        "time": {"created": 20, "completed": 40},
+        "content": [
+            {
+                "type": "tool",
+                "id": f"call_{i}",
+                "name": "bash",
+                "executed": True,
+                "state": {
+                    "status": "completed",
+                    "input": {"command": f"ls {i}"},
+                    "content": [],
+                    "metadata": {},
+                },
+            }
+            for i in range(6)
+        ],
+    }
+    client = FakeClient(
+        history=[
+            {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+            giant,
+        ]
+    )
+    store = make_store(client)
+    store.load_session("ses_1")
+    assert store.build_cards("ses_1")[-1].collapsed, "C20 baseline: idle giant turn folds"
+
+    store._on_raw_event(ev("e1", "session.execution.started", {"sessionID": "ses_1"}))
+    assert not store.build_cards("ses_1")[-1].collapsed, "running session never pre-folds the tail"
+    store._on_raw_event(
+        ev("e2", "session.step.started", {"sessionID": "ses_1", "assistantMessageID": "msg_a2"})
+    )
+    store._on_raw_event(
+        ev("e3", "session.step.ended", {"sessionID": "ses_1", "assistantMessageID": "msg_a2"})
+    )
+    assert not store.build_cards("ses_1")[-1].collapsed, "gap after the second message: still open"
+    store._on_raw_event(ev("e4", "session.execution.succeeded", {"sessionID": "ses_1"}))
+    assert store.agent_state("ses_1") is AgentState.IDLE
+    assert store.build_cards("ses_1")[-1].collapsed, "the fold arrives exactly once, at the end"
+
+
 def test_inbox_user_message_shows_as_pending(make_store):
     store = make_store(FakeClient())
     store._on_raw_event(
