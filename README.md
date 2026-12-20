@@ -66,7 +66,7 @@ uv run opencode-chat --managed             # поднять свой `opencode s
 ## Тесты, линтинг, типы
 
 ```bash
-uv run pytest              # 101 юнит- + offscreen GUI/E2E-тестов (сервер не нужен);
+uv run pytest              # 219 юнит- + offscreen GUI/E2E-тестов (сервер не нужен);
                            # порядок случайный (pytest-randomly), локально воспроизводится:
                            # --randomly-seed=last (уже в addopts)
 uv run ruff check .        # линтер (конфиг в pyproject.toml)
@@ -77,6 +77,25 @@ uv run basedpyright        # типы (basedpyright, recommended)
 Все гейты прогоняются в CI (GitHub Actions, `.github/workflows/ci.yml`) на
 Python 3.10 и 3.13, headless-Qt (`QT_QPA_PLATFORM=offscreen`). Изменения —
 в [CHANGELOG.md](CHANGELOG.md).
+
+## Диагностика (логирование)
+
+Библиотека только пишет записи через стандартный `logging` (поддерево
+логгеров `opencode_qt`) и никогда сама не настраивает обработчики — это
+дело хоста. Для своих хостов есть готовая кнопка: `setup_logging()`
+(уровень DEBUG включает диагностику вида press-dbg / геометрия-аудит; по
+умолчанию уровень берётся из `OPENCODE_QT_DEBUG=1`, формат — компактный,
+с миллисекундами и именами потоков). Хосты `opencode-chat` и
+`opencode_qt.demo` вызывают её сами, так что привычный рычаг работает:
+
+```bash
+OPENCODE_QT_DEBUG=1 uv run opencode-chat --session …   # DEBUG-диагностика в stderr
+```
+
+Встраиваясь как библиотека, настраивайте логгер `opencode_qt` как угодно
+своему — код диагностики ключуется от эффективного уровня, а не от
+окружения. (Например: `setup_logging(debug=True)` или
+`logging.getLogger("opencode_qt").setLevel(logging.DEBUG)` + свой handler.)
 
 ## Быстрый старт (как библиотеки)
 

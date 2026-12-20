@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from .chat_widget import OpenCodeChatWidget
 from .context import ContextDiagnostic, ContextPolicy, ContextSelection
+from .logging_setup import setup_logging
 from .store import OpenCodeSessionStore
 
 #: hard cap for the demo viewer - beyond this we refuse to slurp the file
@@ -336,6 +337,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session", help="session id to open (default: most recent)")
     parser.add_argument("--managed", action="store_true", help="spawn own `opencode serve`")
     args = parser.parse_args(argv)
+
+    # D24: the OPENCODE_QT_DEBUG knob now configures real logging (stderr,
+    # DEBUG with timestamps/threads); embedders are free to configure the
+    # "opencode_qt" logger subtree themselves instead
+    setup_logging()
 
     app = QApplication.instance() or QApplication(sys.argv)
     managed: ManagedServer | None = None

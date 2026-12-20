@@ -24,6 +24,7 @@ from .context import (
     ContextSelection,
     build_attachments,
 )
+from .logging_setup import setup_logging
 from .models import ContentSegment, MessageRecord, normalize_raw
 from .server import (
     AUTH_USERNAME,
@@ -69,6 +70,7 @@ __all__ = [
     "iter_blocks",
     "normalize_raw",
     "render_cards",
+    "setup_logging",
     "verify_server",
 ]
 

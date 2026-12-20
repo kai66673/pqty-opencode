@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import difflib
 import html as html_mod
+import logging
 import os
 import re
-import sys
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -85,8 +85,9 @@ CACHE_LIMIT = 200
 #: 2.7 s of rebuilds a thrashing cache caused on resizes)
 CACHE_BUDGET_FACTOR = 2
 CACHE_BUDGET_CAP = 40000
-#: env-gated press tracing (OPENCODE_QT_DEBUG=1)
-_DEBUG_PRESS = bool(os.environ.get("OPENCODE_QT_DEBUG"))
+#: module diagnostics logger (D24): DEBUG means press-trace + geometry audit
+#: live; setup is the host's job (see opencode_qt.setup_logging / OPENCODE_QT_DEBUG)
+logger = logging.getLogger(__name__)
 #: hard ceiling for one card's layout height. QListView (TopToBottom flow)
 #: accumulates per-row line heights in a qint16: a row taller than 32767 px
 #: gets its view rect clamped while the delegate keeps painting the full
@@ -1361,12 +1362,16 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             return False
         local = event.position().toPoint() - option.rect.topLeft()
         hit = self._hit(lay, local)
-        if _DEBUG_PRESS:
-            print(
-                f"[press-dbg] row={index.row()} rect={option.rect.width()}x{option.rect.height()} "
-                f"local=({local.x()},{local.y()}) hit={hit[1] if hit else None} "
-                f"lay_h={lay.height}",
-                file=sys.stderr,
+        if logger.isEnabledFor(logging.DEBUG):  # D24: replaces the env-gated print
+            logger.debug(
+                "[press-dbg] row=%s rect=%dx%d local=(%d,%d) hit=%s lay_h=%d",
+                index.row(),
+                option.rect.width(),
+                option.rect.height(),
+                local.x(),
+                local.y(),
+                hit[1] if hit else None,
+                lay.height,
             )
         if hit is None:
             return False

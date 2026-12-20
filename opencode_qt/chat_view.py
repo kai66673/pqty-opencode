@@ -12,8 +12,7 @@ the bare card id, so clicks and menus address the card, not a block.
 
 from __future__ import annotations
 
-import os
-import sys
+import logging
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -35,6 +34,8 @@ from .chat_controller import ChatController
 from .chat_delegate import RecursiveCardDelegate
 from .chat_model import iter_blocks
 
+#: module diagnostics logger (D24): DEBUG enables the geometry audit timer
+logger = logging.getLogger(__name__)
 RELAYOUT_DEBOUNCE_MS = 120
 #: C10b: how long stale row slots wait for a batched touch after paint
 #: flagged them (one model signal per scroll burst, not per row)
@@ -122,8 +123,10 @@ class ChatListView(QListView):
         _ = self.pressed.connect(lambda _i: self._set_pinned(False))  # pyright: ignore[reportUnknownLambdaType]
         self.viewport().installEventFilter(self)
 
-        # env-gated diagnostics: periodic view-vs-delegate geometry audit
-        if os.environ.get("OPENCODE_QT_DEBUG"):
+        # level-gated diagnostics (D24): periodic view-vs-delegate geometry
+        # audit; enabled when the host configures opencode_qt logging for
+        # DEBUG (setup_logging / OPENCODE_QT_DEBUG via the hosts)
+        if logger.isEnabledFor(logging.DEBUG):
             self._dbg_timer: QTimer = QTimer(self)
             self._dbg_timer.setInterval(4000)
             _ = self._dbg_timer.timeout.connect(self._audit_rects)
@@ -432,7 +435,7 @@ class ChatListView(QListView):
         ]
         QApplication.clipboard().setText("\n\n".join(parts))
 
-    # -- diagnostics (OPENCODE_QT_DEBUG=1) ------------------------------------------
+    # -- diagnostics (log level DEBUG, see logging_setup) ------------------------------
     def _audit_rects(self) -> None:
         """Log rows where the view's cached geometry disagrees with the delegate."""
         for i in range(self.model().rowCount()):
@@ -443,10 +446,12 @@ class ChatListView(QListView):
             if lay is None:
                 continue
             if vr.height() != lay.height + 1:
-                print(
-                    f"[rect-dbg] row={i} MISMATCH "
-                    f"view={vr.width()}x{vr.height()} delegate={lay.height + 1}",
-                    file=sys.stderr,
+                logger.debug(
+                    "[rect-dbg] row=%s MISMATCH view=%dx%d delegate=%d",
+                    i,
+                    vr.width(),
+                    vr.height(),
+                    lay.height + 1,
                 )
 
     def relayout_now(self) -> None:

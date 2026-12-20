@@ -28,6 +28,7 @@ from PySide6.QtCore import QCoreApplication, QTimer
 
 from .api import OpenCodeClient
 from .cards import render_cards
+from .logging_setup import setup_logging
 from .server import ManagedServer, ServerDiscoveryError, ServerInfo, discover_service
 from .sse import SSEWorker
 from .store import OpenCodeSessionStore
@@ -82,6 +83,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.screenshot and not args.gui) or (args.chat and not args.gui):
         parser.error("--screenshot requires --gui")
+    # the demo's own console narration stays print (it IS its UI); this only
+    # wires the library's own diagnostics (D24), relevant once --gui mounts
+    # real widgets and their DEBUG paths (press/audit) start firing
+    setup_logging()
 
     if args.gui:
         from PySide6.QtWidgets import QApplication
