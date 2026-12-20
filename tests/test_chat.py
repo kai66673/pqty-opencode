@@ -1961,3 +1961,57 @@ def test_session_fold_all_cards_menu(qapp: QApplication) -> None:
     assert _menu_map(again)["Expand all cards"], "availability flipped after folding"
     _menu_action(again, "Expand all cards").trigger()
     assert all(not c.collapsed for c in rig.model.cards())
+
+
+# ------------------------------------------------------- question tool (C21)
+QUESTION_HISTORY: list[dict[str, Any]] = [
+    {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+    {
+        "id": "msg_a1",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"providerID": "p", "id": "m"},
+        "finish": "stop",
+        "time": {"created": 20},
+        "content": [
+            {
+                "type": "tool",
+                "id": "call_q",
+                "name": "question",
+                "executed": False,
+                "state": {
+                    "status": "completed",
+                    "input": {
+                        "questions": [
+                            {
+                                "header": "P3",
+                                "question": "Pick?",
+                                "options": [
+                                    {"label": "One", "description": "first"},
+                                    {"label": "Two"},
+                                ],
+                            }
+                        ]
+                    },
+                    "content": [
+                        {"type": "text", "text": 'User has answered your questions: "Pick?"="Two".'}
+                    ],
+                    "metadata": {"answers": [["Two"]], "truncated": False},
+                },
+            }
+        ],
+    },
+]
+
+
+def test_question_block_painting_marks_the_answer(qapp: QApplication) -> None:
+    rig = Rig(qapp, history=QUESTION_HISTORY)
+    block = rig.controller.find_block("msg_a1#0")
+    assert block is not None and block.language == "question"
+    doc, _pairs = rig.view.delegate._make_doc(block, rig.option_for(1))
+    text = doc.toPlainText()
+    assert "P3: Pick?" in text and "✓ Two" in text and "· One" in text
+    assert "User has answered" not in text, "boilerplate never reaches the paint"
+    html = doc.toHtml()
+    assert "#3fb950" in html or "#1a7f37" in html, "the chosen option paints green"
+    assert "One" in html  # the unchosen option line is still there

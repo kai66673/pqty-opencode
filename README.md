@@ -12,7 +12,7 @@ PySide6-виджет для встраивания OpenCode-агента (V2 HTT
 |---|---|
 | 1. Сеть и Store | `server.py` (discovery shared-сервиса + ManagedServer), `api.py` (REST), `sse.py` (SSEWorker(QThread)), `store.py` (OpenCodeSessionStore: индексы, анти-гонка, reconcile, permissions, агент-стейт) |
 | 2. Маппер | `cards.py`: `build_cards()` - Turn-группировка (ход цельный: compaction/synthetic склеивают, idle невидим; activity-группы шагов со счётчиками «2 commands, 1 edit»; наглядные tool-блоки: «$ cmd» с подсветкой, реальные патчи edit со счётчиками), BlockNode (TEXT/REASONING/TOOL/DIFF/SUBAGENT/NOTICE), вложенность субагентов |
-| 4. Интерактив | `chat_widget.py`: `OpenCodeChatWidget` - combo сессий, новая сессия, индикатор стейта, Abort, ввод (Enter/Shift+Enter/Esc), permissions-плашка, sticky-scroll «↓ N», фоновый REST через QThreadPool |
+| 4. Интерактив | `chat_widget.py`: `OpenCodeChatWidget` - combo сессий, новая сессия, индикатор стейта, Abort, ввод (Enter/Shift+Enter/Esc), permissions-плашка, плашка ответа на вопросы агента (FormsBar), sticky-scroll «↓ N», фоновый REST через QThreadPool |
 | 3. GUI-слой | `chat_model.py` (CardListModel+iter_blocks), `chat_controller.py` (ревизии, collapse, дебаунс, дифф-синхронизация), `chat_delegate.py` (LRU-кэш QTextDocument, hit-rects, копирование, markdown/Pygments/DIFF), `chat_view.py` (ChatListView + relayout) |
 | 4b. Хост-GUI | `chat_app.py` (запуск: `opencode-chat`): сайдбар сессий, строка состояния (SSE/сервер), меню — демо-хост виджета |
 | 5. Интеграция | `context.py` (`ChatContextProvider`/`build_attachments`), вложения в send (`files[]`) + полоса чипов с toggle; click-to-open: `fileRequested(path, line)` (линки в TEXT/TOOL, path-чипы TOOL/DIFF, чипы вложений `📎` в USER-карточках); хост `chat_app.py`: док «Файл» (подсветка строки) + provider из выделения вьюера |
@@ -128,6 +128,14 @@ edit · done — all wrapped»), клик по ней разворачивает
 Внутренние свёртки (группы шагов, tool-блоки) — независимый слой: свёртка
 карточки их не трогает и разворот восстанавливает всё как было.
 
+Когда агент задаёт вопрос (`question`-тул), в транскрипте он печатается
+диалогом — заголовок и варианты ответов, выбранные помечены ✓, невыбранные
+остаются видны (·). Пока ответ не дан, над полем ввода появляется плашка
+ответа: варианты (с описаниями), мультивыбор, «свой вариант…», кнопки
+ответа; «Ответить» активна, только когда на все поля есть ответ. Индикатор
+состояния подсвечивает ожидание («waiting answer»), вопрос учтён в сводке
+хода («2 commands, 1 question · …»).
+
 `OpenCodeChatWidget(store)` — самодостаточная панель чата; взаимодействие с
 приложением-хостом идёт только через эти сигналы/методы (продвинутый сценарий
 демо-хоста `ChatDemoWindow` — живой пример их использования).
@@ -138,7 +146,7 @@ edit · done — all wrapped»), клик по ней разворачивает
 |---|---|
 | `sessionChanged(session_id)` | хост переключил/создал сессию |
 | `fileRequested(path, line)` | клик по пути/линку в карточке — хост открывает файл (демо открывает свой док «Файл») |
-| `agentStateChanged(state)` | состояние агента текущей сессии (`idle` / `running` / `waiting-permission` — `AgentState.value`) |
+| `agentStateChanged(state)` | состояние агента текущей сессии (`idle` / `running` / `waiting_permission` / `waiting_form` — `AgentState.value`) |
 | `promptFinished(message_id, error)` | отправленный через виджет промпт завершён; `error == ""` — успех |
 
 **Хост → чат (методы)**

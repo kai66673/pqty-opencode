@@ -100,6 +100,7 @@ class FakeClient:
         history=None,
         message_map=None,
         permissions=(),
+        forms=(),
         active=(),
         during_fetch_events=(),
         child_sessions=None,
@@ -124,6 +125,8 @@ class FakeClient:
         self.child_calls: dict[str, int] = {}
         self.message_map: dict[str, dict[str, Any]] = dict(message_map or {})
         self.permissions: list[dict[str, Any]] = list(permissions)
+        self.forms: list[dict[str, Any]] = list(forms)
+        self.form_replies: list[tuple[str, str, dict[str, Any]]] = []
         self.active: set[str] = set(active)
         self.store: OpenCodeSessionStore | None = None
         self.during_fetch_events: list[dict[str, Any]] = list(during_fetch_events)
@@ -146,6 +149,12 @@ class FakeClient:
 
     def list_permissions(self, sid: str) -> list[dict[str, Any]]:
         return list(self.permissions)
+
+    def list_forms(self, sid: str) -> list[dict[str, Any]]:
+        return copy.deepcopy(self.forms)
+
+    def reply_form(self, sid: str, form_id: str, answer: dict[str, Any]) -> None:
+        self.form_replies.append((sid, form_id, answer))
 
     def list_models(self) -> list[dict[str, Any]]:
         return [{"id": "fake-model", "modelID": "fake-model", "limit": {"context": 100000}}]

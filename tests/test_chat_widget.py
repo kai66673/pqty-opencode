@@ -14,8 +14,12 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
     QLabel,
+    QLineEdit,
     QPushButton,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -724,3 +728,148 @@ def test_session_directory_flows_into_the_delegate(qapp: QApplication) -> None:
     finally:
         wrig.window.deleteLater()
         qapp.processEvents()
+
+
+# ------------------------------------------------------- question forms (C21)
+QFORM = {
+    "id": "frm_q1",
+    "sessionID": "ses_1",
+    "title": "Questions",
+    "metadata": {"kind": "question", "tool": {"messageID": "msg_a1", "id": "call_q"}},
+    "fields": [
+        {
+            "key": "q0",
+            "title": "P3",
+            "description": "Pick?",
+            "type": "string",
+            "options": [
+                {"value": "Alpha", "label": "Alpha", "description": "first"},
+                {"value": "Beta", "label": "Beta"},
+            ],
+            "custom": True,
+        },
+        {
+            "key": "q1",
+            "title": "PM",
+            "type": "multiselect",
+            "options": [{"value": "X", "label": "X"}, {"value": "Y", "label": "Y"}],
+            "minItems": 1,
+        },
+    ],
+}
+
+
+def _askq(wrig: WRig) -> None:
+    wrig.store._on_raw_event(ev("q1", "form.created", {"form": dict(QFORM)}))
+    wrig.wait(50)  # bar rebuild is queued via singleShot(0)
+
+
+def _submit(bar: QWidget) -> QPushButton:
+    btns = [b for b in bar.findChildren(QPushButton) if b.property("form_id") == "frm_q1"]
+    assert len(btns) == 1
+    return btns[0]
+
+
+def test_form_bar_appears_validates_and_replies(wrig: WRig) -> None:
+    wrig.open()
+    assert not wrig.widget.forms.isVisible()
+    _askq(wrig)
+    bar = wrig.widget.forms
+    assert bar.isVisible()
+    assert "waiting answer" in wrig.widget.state_label.text()
+    submit = _submit(bar)
+    assert not submit.isEnabled(), "the placeholder combo selection is not an answer"
+    combo = bar.findChild(QComboBox)
+    assert combo is not None
+    combo.setCurrentIndex(combo.findData("Beta"))
+    assert not submit.isEnabled(), "multiselect minItems=1 blocks until something is checked"
+    boxes = bar.findChildren(QCheckBox)
+    assert len(boxes) == 2
+    boxes[0].setChecked(True)  # option X
+    assert submit.isEnabled()
+    submit.click()
+    assert wrig.client.form_replies == [("ses_1", "frm_q1", {"q0": "Beta", "q1": ["X"]})]
+    wrig.wait(50)
+    assert not bar.isVisible()  # optimistic resolve hides the form
+    assert "running" not in wrig.widget.state_label.text()
+
+
+def test_form_bar_custom_option_beats_combo(wrig: WRig) -> None:
+    wrig.open()
+    _askq(wrig)
+    bar = wrig.widget.forms
+    combo = bar.findChild(QComboBox)
+    assert combo is not None
+    combo.setCurrentIndex(combo.count() - 1)  # the "свой вариант…" sentinel item
+    edits = [e for e in bar.findChildren(QLineEdit) if e.placeholderText() == "свой вариант"]
+    assert edits and edits[0].isVisible(), "choosing the custom item reveals the text line"
+    edits[0].setText("Omega")
+    for box in bar.findChildren(QCheckBox):
+        if box.text().startswith("Y"):
+            box.setChecked(True)
+    submit = _submit(bar)
+    assert submit.isEnabled()
+    submit.click()
+    assert wrig.client.form_replies == [("ses_1", "frm_q1", {"q0": "Omega", "q1": ["Y"]})]
+
+
+def test_form_bar_when_conditions_and_field_kinds(wrig: WRig) -> None:
+    form = {
+        "id": "frm_2",
+        "sessionID": "ses_1",
+        "title": "Setup",
+        "fields": [
+            {
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "options": [{"value": "auto"}, {"value": "manual"}],
+            },
+            {"key": "flag", "title": "Confirm?", "type": "boolean", "default": True},
+            {
+                "key": "count",
+                "title": "Count",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5,
+                "default": 2,
+                "when": [{"key": "mode", "op": "eq", "value": "manual"}],
+            },
+        ],
+    }
+    wrig.open()
+    wrig.store._on_raw_event(ev("q2", "form.created", {"form": form}))
+    wrig.wait(50)
+    bar = wrig.widget.forms
+    spin = bar.findChild(QSpinBox)
+    assert spin is not None
+    assert not spin.isVisible(), "when-condition hides the row initially"
+    assert spin.value() == 2
+    combo = bar.findChild(QComboBox)
+    assert combo is not None
+    submit = next(b for b in bar.findChildren(QPushButton) if b.property("form_id") == "frm_2")
+    assert not submit.isEnabled(), "required choice pending"
+    combo.setCurrentIndex(combo.findData("manual"))
+    assert spin.isVisible(), "when-condition re-evaluated on change"
+    assert submit.isEnabled()  # boolean default + integer default answer themselves
+    submit.click()
+    assert wrig.client.form_replies == [
+        ("ses_1", "frm_2", {"mode": "manual", "flag": True, "count": 2})
+    ]
+
+
+def test_pending_forms_surfaced_on_open(wrig: WRig) -> None:
+    """A question asked BEFORE the widget opened must show up: the background
+    history fetch also carries the prefetched forms (3-tuple regression)."""
+    wrig.client.forms.append(dict(QFORM))
+    wrig.open()
+    assert wrig.wait_until(lambda: wrig.widget.forms.isVisible())
+    assert wrig.client.form_replies == []
+
+
+def test_form_for_other_session_is_ignored(wrig: WRig) -> None:
+    wrig.open()
+    other = dict(QFORM, id="frm_x", sessionID="ses_other")
+    wrig.store._on_raw_event(ev("q9", "form.created", {"form": other}))
+    wrig.wait(50)
+    assert not wrig.widget.forms.isVisible()

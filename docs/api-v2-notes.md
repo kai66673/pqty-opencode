@@ -77,3 +77,38 @@ store забирает `data.content`. Тем не менее V2-типы объ
 поэтому нормализатор (`tool_segment_from_raw`) предпочитает `content[]`, но
 падает на `output`, если `content` отсутствует — вывод тула не должен теряться
 молча (тесты test_tool_output_string_fallback / test_tool_output_content_wins_over_string).
+
+## Forms (вопросы агента): contract (проверено живьём 2026-12-20, сервер 2.6.4)
+
+Инструмент ``question`` сервер **перехватывает**: TOOL-часть в истории имеет
+``executed: false`` и живёт своей жизнью, а для ответа создаётся **Form**
+(``frm_…``). Документация V2 встроена в бинарь ``opencode.exe`` (секции
+``api/form.md``, ``api/session/form.md`` — доставали из ``strings``).
+
+**REST** (все под ``/api``): ``GET /api/form`` (pending по локации),
+``GET /api/session/{sid}/form`` (pending форм сессии, ``{"data": Form.Info[]}``),
+``GET /api/session/{sid}/form/{fid}`` (``Form.Detail`` с ``state``),
+``POST .../form/{fid}/reply`` с телом ``{"answer": {key: value}}`` → **204 no content**.
+``Form.Info = {id, sessionID, title, metadata?, fields[]}``; поля: ``string``
+(у одиночных вопросов — с ``options[{value,label,description}]`` и ``custom: true``),
+``multiselect`` (вопросы ``multiple: true``; ``minItems/maxItems``, ``custom``),
+``boolean``, ``number``, ``integer``, ``external`` (url, недоступен для ответа);
+общие атрибуты ``key/title/description/required/hidden/default`` и условности
+``when: [{key, op: eq|neq, value}]``. ``Form.State = pending | answered{answer} | cancelled{message?}``.
+
+**Живая последовательность SSE** (вопрос на 1 поле, замерено на scratch-сессии):
+``session.tool.input.started → input.ended → session.tool.called (executed:false)
+→ form.created``; ответ: ``POST reply 204 → form.replied (data: {id, sessionID,
+answer}) → session.tool.success`` (boilerplate-текст «User has answered…» в
+``content[]`` + ``metadata.answers`` — список списков по порядку вопросов).
+Внешняя отмена — ``form.cancelled``. **Ключевой грабель:** у ``form.created``
+НЕТ ``data.sessionID`` — весь payload (включая сессию) вложен в ``data.form``,
+роутинг/бак buffering обязаны читать ``data.form.sessionID`` (в сторе —
+``_event_session_id``).
+
+**Tool-часть** в истории: пока form не отвечен, статус ``running`` (input уже
+полный — вопрос виден в транскрипте до плашки ответа); после — ``completed``,
+``metadata.answers[i]`` = выбранные значения (для ``custom`` — напечатанный
+текст отдельным элементом). ``form.metadata = {kind: "question", tool:
+{messageID, id}}`` — ссылка на TOOL-часть в той же сессии (идентификатор
+``call_…``).

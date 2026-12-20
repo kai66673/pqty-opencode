@@ -1,11 +1,12 @@
 """OpenCodeChatWidget - the embeddable interactive chat (Этап 4).
 
 Composition: session header (combo + new session + state + stop),
-:class:`ChatListView`, an inline permission bar (not a modal) and a prompt
-input (Enter sends, Shift+Enter inserts a newline, Esc interrupts). History
-and session lists are fetched on a background thread pool - httpx clients
-are thread-safe, so workers only do REST and hand results back via queued
-Qt signals; all store/model mutation stays on the GUI thread.
+:class:`ChatListView`, inline permission and question-form bars (not modals)
+and a prompt input (Enter sends, Shift+Enter inserts a newline, Esc
+interrupts). History and session lists are fetched on a background thread
+pool - httpx clients are thread-safe, so workers only do REST and hand
+results back via queued Qt signals; all store/model mutation stays on the GUI
+thread.
 """
 
 # pyright: reportUnusedCallResult=false
@@ -23,13 +24,17 @@ from typing import Any
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -68,6 +73,10 @@ class _FetchSignals(QObject):
     finished = Signal(str, object, object, object)  # sid, messages, permissions, error
 
 
+class _HistoryFetchSignals(QObject):
+    finished = Signal(str, object, object, object, object)  # sid, msgs, perms, forms, error
+
+
 class _HistoryTask(QRunnable):
     """REST only (thread pool); never touches store state."""
 
@@ -75,16 +84,17 @@ class _HistoryTask(QRunnable):
         super().__init__()
         self._store = store
         self._sid = session_id
-        self.signals = _FetchSignals()
+        self.signals = _HistoryFetchSignals()
 
     def run(self) -> None:
         try:
             messages = self._store.client.list_messages(self._sid)
             permissions = self._store.client.list_permissions(self._sid)
+            forms = self._store.client.list_forms(self._sid)
             error: str | None = None
         except Exception as exc:
-            messages, permissions, error = None, None, str(exc)
-        self.signals.finished.emit(self._sid, messages, permissions, error)
+            messages, permissions, forms, error = None, None, None, str(exc)
+        self.signals.finished.emit(self._sid, messages, permissions, forms, error)
 
 
 class _ListTask(QRunnable):
@@ -228,6 +238,295 @@ class PermissionsBar(QWidget):
             self._store.storeError.emit(f"permission reply failed: {exc}")
 
 
+# ---------------------------------------------------------------- question forms
+class FormsBar(QWidget):
+    """Inline (non-modal) pending answer forms for one session (C21).
+
+    The agent's ``question`` tool materializes server-side as a ``Form``:
+    ``fields`` carry V2 field kinds (verified live on v2.6.4): string with
+    ``options`` + ``custom`` (single question) renders as a choice combo
+    with a free-text line; ``multiple: true`` questions arrive as
+    ``multiselect`` (checkbox list); boolean/number/integer get the
+    matching editors; ``external`` fields are display-only. Every field
+    keeps an extractor into the ``answer`` record keyed by ``field.key``;
+    ``when`` conditions (eq/neq against sibling values) toggle row
+    visibility, and Submit stays disabled until each field resolves to a
+    usable value (option-chosen strings included - a placeholder combo
+    selection is not an answer).
+    """
+
+    _PLACEHOLDER = "\u0000choose\u0000"  # unselectable sentinel item data
+
+    def __init__(self, store: OpenCodeSessionStore, parent: Any | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._sid: str | None = None
+        self._box = QVBoxLayout(self)
+        self._box.setContentsMargins(6, 4, 6, 4)
+        self._box.setSpacing(6)
+        self.hide()
+
+    def set_session(self, session_id: str | None) -> None:
+        self._sid = session_id
+        self.rebuild()
+
+    @Slot()
+    def notify(self) -> None:
+        QTimer.singleShot(0, self.rebuild)
+
+    def rebuild(self) -> None:
+        while self._box.count():
+            item = self._box.takeAt(0)
+            row = item.widget() if item is not None else None
+            if row is not None:
+                row.deleteLater()
+        forms = self._store.pending_forms(self._sid) if self._sid else []
+        for form in forms:
+            self._box.addWidget(self._make_form(form))
+        self.setVisible(bool(forms))
+
+    def _make_form(self, form: dict[str, Any]) -> QWidget:
+        fid = str(form.get("id") or "")
+        panel = QWidget(self)
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
+
+        title = str(form.get("title") or "Question")
+        submit = QPushButton("Ответить", panel)
+        submit.setProperty("form_id", fid)
+        head = QHBoxLayout()
+        cap = QLabel(title, panel)
+        font = cap.font()
+        font.setBold(True)
+        cap.setFont(font)
+        head.addWidget(cap, 1)
+        head.addWidget(submit)
+        outer.addLayout(head)
+
+        fields: list[tuple[dict[str, Any], tuple[QWidget, Any]]] = []
+        for raw in form.get("fields") or []:
+            if not isinstance(raw, dict):
+                continue
+            built = self._make_field(panel, raw)
+            if built is None:
+                continue
+            widget, extract = built
+            outer.addWidget(widget)
+            fields.append((raw, (widget, extract)))
+
+        def values() -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for raw, (_w, extract) in fields:
+                if extract is not None and isinstance(raw.get("key"), str):
+                    out[str(raw["key"])] = extract()
+            return out
+
+        def refresh() -> None:
+            current = values()
+            for raw, (widget, _extract) in fields:
+                _ = widget.setVisible(self._when_ok(raw, current))
+            submit.setEnabled(
+                all(
+                    self._field_answered(raw, current.get(str(raw.get("key")))) for raw, _ in fields
+                )
+            )
+
+        for _raw, (widget, _extract) in fields:
+            _ = self._connect_any_change(widget, refresh)
+        refresh()  # initial: when-conditions + default-driven validity
+
+        def send(_checked: bool = False) -> None:
+            if self._sid is None or not fid:
+                return
+            try:
+                self._store.reply_form(self._sid, fid, values())
+            except Exception as exc:
+                self._store.storeError.emit(f"form reply failed: {exc}")
+
+        _ = submit.clicked.connect(send)
+        return panel
+
+    # -- field editors ------------------------------------------------------------
+    def _make_field(self, parent: QWidget, fld: dict[str, Any]) -> tuple[QWidget, Any] | None:
+        """One editor row + answer extractor (None extractor = display-only)."""
+        ftype = str(fld.get("type") or "")
+        title = " ".join(str(fld.get("title") or "").split())
+        desc = " ".join(str(fld.get("description") or "").split())
+        options = [o for o in (fld.get("options") or []) if isinstance(o, dict)]
+        row = QWidget(parent)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        if ftype == "external":
+            label = QLabel(f"{title or desc or fld.get('key', '')}  ({fld.get('url', '')})", row)
+            label.setWordWrap(True)
+            lay.addWidget(label, 1)
+            return row, None
+
+        prompt = desc or title
+        if ftype == "boolean":
+            box = QCheckBox(prompt or title, row)
+            box.setChecked(bool(fld.get("default") or False))
+            lay.addWidget(box, 1)
+            return row, box.isChecked
+
+        if ftype in ("number", "integer"):
+            lo, hi = fld.get("minimum"), fld.get("maximum")
+            value = fld.get("default")
+            if ftype == "integer":
+                spin_i = QSpinBox()
+                if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                    spin_i.setRange(int(lo), int(hi))
+                if isinstance(value, (int, float)):
+                    spin_i.setValue(int(value))
+                editor: QWidget = spin_i
+                read = spin_i.value
+            else:
+                spin_f = QDoubleSpinBox()
+                if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                    spin_f.setRange(float(lo), float(hi))
+                if isinstance(value, (int, float)):
+                    spin_f.setValue(float(value))
+                editor = spin_f
+                read = spin_f.value
+            lay.addWidget(QLabel(prompt or title, row))
+            lay.addWidget(editor)
+            return row, read
+
+        if ftype == "multiselect":
+            holder = QWidget(row)
+            vlay = QVBoxLayout(holder)
+            vlay.setContentsMargins(0, 0, 0, 0)
+            vlay.setSpacing(1)
+            vlay.addWidget(QLabel(prompt or title, holder))
+            boxes: list[QCheckBox] = []
+            for opt in options:
+                value = str(opt.get("value") or opt.get("label") or "")
+                box = QCheckBox(self._option_text(opt), holder)
+                box.setProperty("value", value)
+                box.setChecked(value in {str(x) for x in (fld.get("default") or [])})
+                vlay.addWidget(box)
+                boxes.append(box)
+            extra_edit: QLineEdit | None = None
+            if fld.get("custom"):
+                extra_edit = QLineEdit(holder)
+                extra_edit.setPlaceholderText("свой вариант")
+                vlay.addWidget(extra_edit)
+
+            def collect() -> list[str]:
+                picked = [str(b.property("value")) for b in boxes if b.isChecked()]
+                if extra_edit is not None:
+                    extra = extra_edit.text().strip()
+                    if extra:
+                        picked.append(extra)
+                return picked
+
+            lay.addWidget(holder, 1)
+            return row, collect
+
+        # string: options+custom (the question-tool shape) -> combo + free text;
+        # bare string -> plain line edit
+        if options:
+            combo = QComboBox(row)
+            combo.addItem("— выберите —", self._PLACEHOLDER)
+            for opt in options:
+                combo.addItem(
+                    self._option_text(opt), str(opt.get("value") or opt.get("label") or "")
+                )
+            custom_edit: QLineEdit | None = None
+            if fld.get("custom"):
+                combo.addItem("свой вариант…", self._PLACEHOLDER)
+                custom_edit = QLineEdit(row)
+                custom_edit.setPlaceholderText("свой вариант")
+                custom_edit.setVisible(False)
+                lay.addWidget(custom_edit)
+                _ = combo.currentIndexChanged.connect(
+                    lambda _i, e=custom_edit, c=combo: e.setVisible(
+                        c.currentData() == self._PLACEHOLDER
+                    )
+                )
+            default = fld.get("default")
+            want = combo.findData(default) if isinstance(default, str) else -1
+            combo.setCurrentIndex(want if want >= 0 else 0)
+            if prompt or title:
+                lay.addWidget(QLabel(prompt or title, row), 1)
+            lay.addWidget(combo)
+
+            def picked() -> str:
+                text = custom_edit.text().strip() if custom_edit is not None else ""
+                if text:
+                    return text
+                data = combo.currentData()
+                return "" if data == self._PLACEHOLDER else str(data or "")
+
+            return row, picked
+        edit = QLineEdit(row)
+        if prompt:
+            edit.setPlaceholderText(prompt)
+        default = fld.get("default")
+        if isinstance(default, str):
+            edit.setText(default)
+        if title and prompt and title != prompt:
+            lay.addWidget(QLabel(title, row))
+        lay.addWidget(edit, 1)
+        return row, (lambda: edit.text().strip())
+
+    @staticmethod
+    def _option_text(opt: dict[str, Any]) -> str:
+        label = " ".join(str(opt.get("label") or opt.get("value") or "").split())
+        desc = " ".join(str(opt.get("description") or "").split())
+        return f"{label}  —  {desc}" if desc else label
+
+    @staticmethod
+    def _when_ok(fld: dict[str, Any], values: dict[str, Any]) -> bool:
+        for cond in fld.get("when") or []:
+            if not isinstance(cond, dict):
+                continue
+            got = values.get(str(cond.get("key") or ""))
+            want = cond.get("value")
+            op = cond.get("op")
+            if op == "eq" and str(got) != str(want):
+                return False
+            if op == "neq" and str(got) == str(want):
+                return False
+        return True
+
+    def _field_answered(self, fld: dict[str, Any], value: Any) -> bool:
+        ftype = str(fld.get("type") or "")
+        if ftype == "external":
+            return True  # not answerable by us; never blocks Submit
+        if ftype == "boolean":
+            return True
+        if ftype in ("number", "integer"):
+            return True
+        if ftype == "multiselect":
+            lo = fld.get("minItems")
+            picked = value if isinstance(value, list) else []
+            return len(picked) >= (lo if isinstance(lo, int) else 0)
+        if bool(fld.get("required")) or (ftype == "string" and fld.get("options")):
+            return bool(value)
+        return True
+
+    @staticmethod
+    def _connect_any_change(widget: QWidget, slot: Any) -> None:
+        """Hook the common value-changed signals of an editor row.
+
+        Connections live and die with the child widgets (same parent chain as
+        the form row) - nothing to keep in a side list.
+        """
+        for child in (widget, *widget.findChildren(QWidget)):
+            if isinstance(child, QComboBox):
+                _ = child.currentIndexChanged.connect(slot)
+            elif isinstance(child, QCheckBox):
+                _ = child.toggled.connect(slot)
+            elif isinstance(child, QLineEdit):
+                _ = child.textChanged.connect(slot)
+            elif isinstance(child, (QSpinBox, QDoubleSpinBox)):
+                _ = child.valueChanged.connect(slot)
+
+
 # ---------------------------------------------------------------- the composite
 class OpenCodeChatWidget(QWidget):
     """Drop-in chat panel bound to a configured :class:`OpenCodeSessionStore`
@@ -237,7 +536,8 @@ class OpenCodeChatWidget(QWidget):
     #: a path/link inside a card was clicked: (absolute path, 1-based line or 0)
     fileRequested = Signal(str, int)
     #: the agent state of the CURRENT session changed (AgentState value:
-    #: "idle" / "running" / "waiting-permission") - host-side gating UI
+    #: "idle" / "running" / "waiting_permission" / "waiting_form") - host-side
+    #: gating UI
     agentStateChanged = Signal(str)
     #: a prompt submitted through this widget finished: (message_id, error;
     #: error is "" on success). Lets a programmatic sender await outcomes
@@ -314,6 +614,12 @@ class OpenCodeChatWidget(QWidget):
         _ = store.permissionResolved.connect(lambda _sid, _rid: self.permissions.notify())
         root.addWidget(self.permissions)
 
+        # agent question forms (C21): same inline pattern as permissions
+        self.forms = FormsBar(store, self)
+        _ = store.formAsked.connect(self._on_form_event)
+        _ = store.formResolved.connect(lambda _sid, _rid: self.forms.notify())
+        root.addWidget(self.forms)
+
         # host-context chips strip (Этап 5.2): shows the attachments a send
         # would carry; each chip toggles its attachment off/on for this send
         self.chips_bar = QFrame(self)
@@ -378,9 +684,10 @@ class OpenCodeChatWidget(QWidget):
         # relative paths in card text resolve against the session's directory
         self._apply_base_dir(session_id)
         # background mode: no synchronous REST on the GUI thread; the fetch
-        # task hands us (messages, permissions) and we feed store.load_session
+        # task hands us (messages, permissions, forms) and we feed store.load_session
         self._controller.set_session(session_id, load=not background)
         self.permissions.set_session(session_id)
+        self.forms.set_session(session_id)
         self._sync_combo(session_id)
         self.status_label.setText("")
         # stale state must not linger: store only emits on *transitions*, so
@@ -409,13 +716,15 @@ class OpenCodeChatWidget(QWidget):
         _ = task.signals.finished.connect(_release)  # housekeeping, direct
         self._pool.start(task)
 
-    def _on_history(self, sid: str, messages: Any, permissions: Any, error: Any) -> None:
+    def _on_history(
+        self, sid: str, messages: Any, permissions: Any, forms: Any, error: Any
+    ) -> None:
         if sid != self._sid:  # a newer switch won the race
             return
         if error:
             self._show_error(str(error))
             return
-        prefetched = (messages, permissions) if messages is not None else None
+        prefetched = (messages, permissions, forms) if messages is not None else None
         self._store.load_session(sid, prefetched=prefetched)  # type: ignore[arg-type]
         if self._store.is_loaded(sid):
             # already loaded before: load_session returns silently (no
@@ -677,6 +986,10 @@ class OpenCodeChatWidget(QWidget):
         if self._sid is not None and req.get("sessionID") in (self._sid, None):
             self.permissions.notify()
 
+    def _on_form_event(self, form: dict[str, Any]) -> None:
+        if self._sid is not None and form.get("sessionID") in (self._sid, None):
+            self.forms.notify()
+
     def _on_agent_state(self, sid: str, state: str) -> None:
         if sid != self._sid:
             return
@@ -684,6 +997,7 @@ class OpenCodeChatWidget(QWidget):
             AgentState.IDLE.value: "idle",
             AgentState.RUNNING.value: "running…",
             AgentState.WAITING_PERMISSION.value: "waiting permission",
+            AgentState.WAITING_FORM.value: "waiting answer",
         }
         self.state_label.setText(glyph.get(state, state))
         self.stop_btn.setEnabled(state != AgentState.IDLE.value)

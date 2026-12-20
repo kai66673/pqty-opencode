@@ -583,3 +583,46 @@ QContextMenuEvent в viewport напрямую (sendEvent), а потребле�
   крупнейший ход 11250 → 61 px; «Collapse all cards» — 2722 px на всю
   сессию (~17× сжатие, весь день в пяти экранах). Для C10 (профиль 1000+
   карточек) это режет и layout-LRU нагрузку: свёрнутая карточка — 2 записи.
+
+### 10.13 Вопросы агента: tool + формы ответа (C21, 2026-12-20)
+
+Две поверхности у одного фича (контракт выжат живьём на 2.6.4, см.
+api-v2-notes «Forms»): **read-only** в транскрипте и **интерактив** для ответа.
+
+- **Read-only — content-политика mapper'а по name-семейству (канон C18):**
+  ``question`` в ``_QUESTION_TOOLS``; title: один вопрос — ``question: <header>``,
+  много — ``questions (N)``; тело: ``Header: question?`` + опции ``✓`` (выбрано)
+  / ``·`` (нет), кастомный напечатанный ответ — своей ``✓``-строкой;
+  boilerplate-вывод «User has answered…» не рисуется вовсе. Тег
+  ``language="question"``; делегат красит выбранные зелёным (#3fb950/#1a7f37),
+  невыбранные — muted-смесью (Text/Base 0.45), вопросные линии — обычным Text.
+  Running-тул не сворачивается (B7-гард) — вопрос виден в списке ДО плашки.
+- **Корзины C17/C20:** новый bucket ``question`` (в порядке после agent),
+  ``1 question / 2 questions``; в summary хода попадает («2 commands, 1 question ·
+  done»); живая корзина даёт «Running question…».
+- **Интерактив — ``FormsBar``** (тот же inline-паттерн, что PermissionsBar,
+  не модалка): ``Form.Fields`` → редакторы (string+options+custom → комбобокс
+  с сентинель-пунктом «свой вариант…» и появляющейся строкой; multiselect →
+  чекбоксы + строка custom; boolean/number/integer → свои поля; external —
+  только label). Answer-record по ``field.key``.
+  Правила валидации Submit: выбор placeholder'ом — НЕ ответ; ``minItems``
+  мультиселекта блокирует; boolean/число с дефолтом отвечают себя сами;
+  ``when``-условия (eq/neq) пересчитывают видимость полей при любом изменении.
+  Custom-текст побеждает комбобокс.
+- **Стор:** ``form.created/replied/cancelled``; роутинг через
+  ``_event_session_id`` (у form.created сессия вложена в ``data.form`` —
+  без фолбэка событие убегало бы из buffering'а; unit-тест на хелпер);
+  pending-формы докупаются после истории (prefetched-кортеж вырос до троек
+  (messages, permissions, forms)); оптимистичный ``reply_form`` (204 → снять
+  сразу, серверный эхо-``form.replied`` идемпотентен).
+- **Агент-стейт:** новый ``AgentState.WAITING_FORM`` (приоритет:
+  permission > form > running > idle), в чипе — «waiting answer»; хосты
+  получают новое значение в ``agentStateChanged``.
+- **Грабли:** PySide6 ``findChildren`` не принимает кортеж типов (TypeError) —
+  перебор ``findChildren(QWidget)`` + isinstance; ``Connection`` нет в рантайм-
+  неймспейсе PySide6 (only stubs) — коннекты храним жизнями виджетов строк.
+- **E2E на живом сервере** (scratch-сессия, удалена): formAsked по SSE →
+  WAITING_FORM → ``reply_form`` 204 → tool completed c ``answers [["Beta"]]`` →
+  idle; эхо-событие не ломает состояние. Тесты: 14 новых (mapper 5, store 3,
+  paint 1, GUI-bar 5 — валидация, custom, when-условия, pending-at-open,
+  чужая сессия).

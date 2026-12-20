@@ -37,9 +37,9 @@ Topology and terminology (fixed 2026-12-20; the code names are canonical):
   ``refs["tool_id"]`` - one API part unfolds into sibling blocks, never an
   intra-block tree;
 * ``BlockNode.language`` is the mapper's presentation tag for the delegate's
-  body paint (``"diff"``, ``"shell"``): tool NAMES never reach the delegate
-  (C18) - the mapper decides per family, the delegate branches on kind+tag
-  and shares one layout for everything;
+  body paint (``"diff"``, ``"shell"``, ``"question"``): tool NAMES never reach
+  the delegate (C18) - the mapper decides per family, the delegate branches on
+  kind+tag and shares one layout for everything;
 * L1 fold (C20): an assistant card carries a one-line ``summary`` (the C17
   baskets over the whole turn + the last answer excerpt) and a mapper fold
   DEFAULT on ``card.collapsed``; the GUI folds the card to head+summary and
@@ -329,8 +329,11 @@ GROUPABLE_KINDS = frozenset(
 _COMMAND_TOOLS = {"shell", "bash", "local_shell"}
 _SEARCH_TOOLS = {"grep", "glob"}
 _AGENT_TOOLS = {"task", "subagent"}
+#: the interactive questions tool (V2): intercepted by the server into a form;
+#: its TOOL part answers via ``meta["answers"]`` (verified live, v2.6.4)
+_QUESTION_TOOLS = {"question"}
 #: bucket order for the summary label (TUI: command, edit, thought, read, ...)
-_ACTIVITY_BUCKETS = ("command", "edit", "thought", "read", "search", "agent", "tool")
+_ACTIVITY_BUCKETS = ("command", "edit", "thought", "read", "search", "agent", "question", "tool")
 
 
 def _activity_bucket(tool_name: str) -> str:
@@ -344,6 +347,8 @@ def _activity_bucket(tool_name: str) -> str:
         return "search"
     if tool_name in _AGENT_TOOLS:
         return "agent"
+    if tool_name in _QUESTION_TOOLS:
+        return "question"
     return "tool"
 
 
@@ -664,7 +669,7 @@ def _tool_blocks(
                 refs=refs,
             )
         )
-    language, body = _tool_body(tool_name, tool_input, output, diff_text, seg.get("error"))
+    language, body = _tool_body(tool_name, tool_input, output, diff_text, seg.get("error"), meta)
     if tool_name == "write" and stat:
         title += " " + stat
     # finished noisy tools (shell/edit/read/grep) fold regardless of size;
@@ -718,6 +723,17 @@ def _tool_title(tool_name: str, tool_input: dict[str, Any] | None, path: str) ->
         if isinstance(pattern, str) and pattern:
             head = f"{tool_name}: {pattern[:60]}"
             return f"{head}  in {path}" if path else head
+    # questions tool: the question header names the block (TUI: "Questions")
+    if tool_name in _QUESTION_TOOLS and isinstance(tool_input, dict):
+        questions = tool_input.get("questions")
+        if isinstance(questions, list) and questions:
+            first = questions[0] if isinstance(questions[0], dict) else {}
+            head = str(first.get("header") or first.get("question") or "").strip()
+            head = " ".join(head.split())[:60]
+            base = f"question: {head}" if head else "question"
+            if len(questions) > 1:
+                return f"questions ({len(questions)})"
+            return base
     return f"{tool_name}: {path}" if path else tool_name
 
 
@@ -801,12 +817,65 @@ def _stat_suffix(additions: int | None, deletions: int | None) -> str:
     return ""
 
 
+def _question_lines(q: dict[str, Any], answer: Any) -> list[str]:
+    """One question: header+text line, then option lines marked by answer.
+
+    ``answer`` is ``meta["answers"][i]`` (list of option values; verified live:
+    ``["Beta"]`` / multi ``["X", "Y"]``). Selected options get ``✓``, others
+    ``·``; answers that match no option (custom typed text) get their own line.
+    """
+    question = " ".join(str(q.get("question") or "").split())
+    header = " ".join(str(q.get("header") or "").split())
+    lines = [
+        f"{header}: {question}"
+        if header and question and header != question
+        else header or question
+    ]
+    chosen: list[str] = []
+    if isinstance(answer, list):
+        chosen = [str(a) for a in answer if str(a)]
+    elif answer:
+        chosen = [str(answer)]
+    matched: set[str] = set()
+    for opt in q.get("options") or []:
+        if not isinstance(opt, dict):
+            continue
+        label = str(opt.get("label") or opt.get("value") or "")
+        value = str(opt.get("value") or "")
+        desc = " ".join(str(opt.get("description") or "").split())
+        picked = (value and value in chosen) or (label and label in chosen)
+        matched.update(x for x in (label, value) if x)
+        tail = f"  — {desc}" if desc else ""
+        lines.append(f"  {'✓' if picked else '·'} {label}{tail}")
+    for value in chosen:  # custom/typed answers match no option
+        if value not in matched:
+            lines.append(f"  ✓ {value}")
+    return [ln for ln in lines if ln]
+
+
+def _question_body(tool_input: dict[str, Any] | None, meta: dict[str, Any]) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    questions = tool_input.get("questions")
+    if not isinstance(questions, list) or not questions:
+        return ""
+    answers = meta.get("answers")
+    answers = answers if isinstance(answers, list) else []
+    groups: list[str] = []
+    for i, q in enumerate(questions):
+        if not isinstance(q, dict):
+            return ""  # unexpected shape: the generic JSON body renders instead
+        groups.append("\n".join(_question_lines(q, answers[i] if i < len(answers) else None)))
+    return "\n\n".join(groups)
+
+
 def _tool_body(
     tool_name: str,
     tool_input: dict[str, Any] | None,
     output: str,
     diff_text: str,
     error: Any,
+    meta: dict[str, Any],
 ) -> tuple[str | None, str]:
     """Body text + paint tag (``language``) for the TOOL block.
 
@@ -814,9 +883,20 @@ def _tool_body(
     input dumps stay only for tools with no better rendering (generic).
     ``read`` drops the JSON: its only field is the path, already in the
     header (and clickable through it).
+    ``question`` tag = the questions tool rendered from input+answers
+    (C18 family policy): the server's "User has answered..." boilerplate
+    output is dropped, chosen options are marked instead.
     """
     parts: list[str] = []
     language: str | None = None
+    if tool_name in _QUESTION_TOOLS:
+        qbody = _question_body(tool_input, meta)
+        if qbody:
+            language = "question"
+            parts.append(qbody)
+            if error:
+                parts.append(str(error))
+            return language, "\n".join(parts)
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if tool_name in _COMMAND_TOOLS and isinstance(command, str) and command.strip():
         parts.append("$ " + command)

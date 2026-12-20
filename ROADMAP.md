@@ -233,20 +233,39 @@
     - слои orthogonal: внутренний фолд блоков при свёртке карточки не трогается;
     - замеры реальной сессии: 9/20 ходов авто-свёрнуты, 45678→37964 px;
       крупнейший ход 11250→61 px; Collapse all cards — 2722 px на всю сессию.
-      Для C10 (п.21) свёрнутая карточка — 2 layout-записи вместо сотен.
-21. **C10: профиль 1000+ карточек:** hit-rate layout-LRU, шторм sizeHint при
+      Для C10 (п.22) свёрнутая карточка — 2 layout-записи вместо сотен.
+21. **Вопросы агента (question/forms) — сделано (C21):** read-only —
+    content-политика mapper'а по name-семейству (канон C18): «question: header»,
+    опции ✓/· по ``metadata.answers``, boilerplate подавлен, тег
+    ``language="question"`` + зелёная/приглушённая отрисовка; новый
+    activity-basket ``question`` («2 commands, 1 question» в summary хода).
+    Интерактив — inline ``FormsBar`` (паттерн PermissionsBar): движки полей V2
+    (combo+custom, multiselect, boolean, spin), answer-record по ``field.key``,
+    placeholder-выбор не ответ, ``minItems`` и ``when``-условия, 204-ответ и
+    оптимистичное снятие. Стор: ``form.*``-события, роутинг вложенного
+    ``data.form.sessionID`` (грабель без фолбэка — потеря buffering'а),
+    prefetched-троекка, ``AgentState.WAITING_FORM`` («waiting answer»).
+    Живой E2E на 2.6.4 пройден (scratch-сессия). Детали: api-v2-notes «Forms»,
+    stage5 §10.13.
+22. **C10: профиль 1000+ карточек:** hit-rate layout-LRU, шторм sizeHint при
     `relayout_now` (touch_all всех строк) — ограничить пересчёт видимыми +/-
     N рядами, остальные отложенно.
-22. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
+23. **SSE-состояние в UI:** conn_label есть; добавить клик по нему для ручного
     реконнекта и явный индикатор backoff-повторов.
-23. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
+24. **Логирование:** print'ы диагностики (`press-dbg`, `rect-dbg`) перевести на
     `logging` с уровнями; OPENCODE_QT_DEBUG как настройка формата.
+25. **Наглядность compaction-блока (хотелка):** у compaction-сообщения в API
+    есть `reason` («auto» — переполнение контекста, в т.ч. перед первым шагом
+    хода; ручной `/compact`), `summary`, `tokens`, `metadata.keepID`, пустой
+    `text`. Показать «Compaction (auto)» в заголовке NOTICE/карточки, при
+    желании — краткую сводку из `summary` (TUI разворачивает её при
+    high-detail); заодно различать auto/manual визуально.
 
 ## E. Дистрибуция и upstream
 
-24. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
+26. Установка: `uv tool install .` / pip-пакет, PKGBUILD для Arch, раздел
     «Установка и запуск» в README (`opencode-chat`, флаги).
-25. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
+27. **Upstream-репорты в Qt** по выверенным граблям: `doc.find().position()`
     = конец совпадения (документация обещает «cursor holding the range»);
     `QTextLine.cursorToX` принимает позиции в масштабе layout, а не строки;
     `QFontMetrics.elidedText` схлопывает текст и при `width == advance`

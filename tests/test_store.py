@@ -6,6 +6,7 @@ same entry point the SSE worker uses (``_on_raw_event``).
 """
 
 import copy
+from typing import Any
 
 import pytest
 from fakes import (
@@ -293,3 +294,72 @@ def test_context_stats(make_store):
     assert cum["tokens"]["cache"]["read"] == 60000
     assert store.session_usage("ses_none") is None
     assert store.context_stats("ses_none") is None
+
+
+# ---------------------------------------------------------------- forms (C21)
+FORM = {
+    "id": "frm_1",
+    "sessionID": "ses_3",
+    "title": "Questions",
+    "metadata": {"kind": "question", "tool": {"messageID": "msg_a1", "id": "call_1"}},
+    "fields": [
+        {
+            "key": "q0",
+            "title": "P3",
+            "description": "Pick?",
+            "type": "string",
+            "options": [{"value": "Alpha", "label": "Alpha"}, {"value": "Beta", "label": "Beta"}],
+            "custom": True,
+        },
+        {
+            "key": "q1",
+            "type": "multiselect",
+            "options": [{"value": "X", "label": "X"}, {"value": "Y", "label": "Y"}],
+            "custom": True,
+        },
+    ],
+}
+
+
+def test_form_lifecycle_and_waiting_form_state(make_store):
+    client = FakeClient(active=["ses_3"])
+    store = make_store(client)
+    store.load_session("ses_3")
+    assert store.agent_state("ses_3") == AgentState.RUNNING
+    # CAREFUL regression: form.created carries NO data.sessionID - the whole
+    # payload nests under data.form (verified live v2.6.4). Routing must cope.
+    store._on_raw_event(ev("f1", "form.created", {"form": dict(FORM)}))
+    assert [f["id"] for f in store.pending_forms("ses_3")] == ["frm_1"]
+    assert store.agent_state("ses_3") == AgentState.WAITING_FORM
+    # optimistic reply resolves immediately; the SSE echo must stay harmless
+    store.reply_form("ses_3", "frm_1", {"q0": "Beta", "q1": ["X", "Y"]})
+    assert client.form_replies == [("ses_3", "frm_1", {"q0": "Beta", "q1": ["X", "Y"]})]
+    assert not store.pending_forms("ses_3")
+    assert store.agent_state("ses_3") == AgentState.RUNNING
+    store._on_raw_event(
+        ev("f2", "form.replied", {"id": "frm_1", "sessionID": "ses_3", "answer": {"q0": "Beta"}})
+    )
+    assert store.agent_state("ses_3") == AgentState.RUNNING
+    # external cancel (agent gave up) clears too
+    store._on_raw_event(ev("f3", "form.created", {"form": dict(FORM)}))
+    store._on_raw_event(ev("f4", "form.cancelled", {"id": "frm_1", "sessionID": "ses_3"}))
+    assert not store.pending_forms("ses_3")
+
+
+def test_pending_forms_refetched_on_history_load(make_store):
+    store = make_store(FakeClient(forms=[dict(FORM)]))
+    asked: list[dict[str, Any]] = []
+    _ = store.formAsked.connect(asked.append)
+    store.load_session("ses_3")
+    assert [f["id"] for f in store.pending_forms("ses_3")] == ["frm_1"]
+    assert asked and asked[0]["title"] == "Questions"
+    assert store.agent_state("ses_3") == AgentState.WAITING_FORM
+
+
+def test_event_session_id_handles_nested_form_payload():
+    nested = {"type": "form.created", "data": {"form": {"sessionID": "ses_x"}}}
+    plain = {"type": "form.replied", "data": {"sessionID": "ses_y", "id": "frm_1"}}
+    empty = {"type": "server.connected", "data": {}}
+    assert OpenCodeSessionStore._event_session_id(nested) == "ses_x"
+    assert OpenCodeSessionStore._event_session_id(plain) == "ses_y"
+    assert OpenCodeSessionStore._event_session_id(empty) == ""

@@ -13,6 +13,8 @@ Key operations used by the widget:
 * ``POST /api/session/{id}/interrupt``      - stop generation ("abort" in V1 terms)
 * ``GET  /api/session/{id}/permission``     - pending permission requests
 * ``POST /api/session/{id}/permission/{rid}/reply`` - once / always / reject
+* ``GET  /api/session/{id}/form``           - pending forms (agent questions)
+* ``POST /api/session/{id}/form/{fid}/reply`` - ``{"answer": {key: value}}``
 """
 
 from __future__ import annotations
@@ -262,6 +264,19 @@ class OpenCodeClient:
         if message is not None:
             body["message"] = message
         self._post(f"/api/session/{session_id}/permission/{request_id}/reply", body)
+
+    # -- forms (agent questions; verified live against v2.6.4) -----------------
+    def list_forms(self, session_id: str) -> list[dict[str, Any]]:
+        """Pending (unanswered) forms of a session - ``Form.Info[]``."""
+        return self._get(f"/api/session/{session_id}/form").json().get("data", [])
+
+    def get_form(self, session_id: str, form_id: str) -> dict[str, Any]:
+        """One form with its settled state (``Form.Detail``) - for history checks."""
+        return self._get(f"/api/session/{session_id}/form/{form_id}").json()["data"]
+
+    def reply_form(self, session_id: str, form_id: str, answer: dict[str, Any]) -> None:
+        """Submit answers keyed by ``field.key``; server answers 204-no-content."""
+        self._post(f"/api/session/{session_id}/form/{form_id}/reply", {"answer": answer})
 
 
 def _clean(data: dict[str, Any] | None) -> dict[str, Any] | None:

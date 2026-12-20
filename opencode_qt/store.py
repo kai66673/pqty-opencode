@@ -15,7 +15,13 @@ the GUI layer:
   even when the volatile SSE stream dropped or duplicated deltas;
 * pending permission requests are fetched right after loading history and kept
   current by ``permission.asked`` / ``permission.replied`` events;
-* agent state per session: ``running`` / ``waiting_permission`` / ``idle``.
+* pending forms (the agent's ``question`` tool - see docs/api-v2-notes.md) work
+  the same way: fetched after history load, tracked by ``form.created`` /
+  ``form.replied`` / ``form.cancelled`` events. CAREFUL: ``form.created`` has
+  NO ``data.sessionID`` - the payload nests everything under ``data.form``,
+  so event routing must look at ``data.form.sessionID`` too;
+* agent state per session: ``running`` / ``waiting_permission`` /
+  ``waiting_form`` / ``idle``.
 
 Threading model: the SSE worker lives in its own QThread; Qt's auto-queued
 connections deliver its signals to the store's (main) thread, so all state
@@ -70,6 +76,7 @@ class AgentState(str, Enum):
     IDLE = "idle"
     RUNNING = "running"
     WAITING_PERMISSION = "waiting_permission"
+    WAITING_FORM = "waiting_form"
 
 
 class StoreClient(Protocol):
@@ -130,6 +137,10 @@ class StoreClient(Protocol):
         message: str | None = None,
     ) -> None: ...
 
+    def list_forms(self, session_id: str, /) -> list[dict[str, Any]]: ...
+
+    def reply_form(self, session_id: str, form_id: str, answer: dict[str, Any], /) -> None: ...
+
 
 def _child_created_ms(child: dict[str, Any]) -> int:
     created = (child.get("time") or {}).get("created")
@@ -164,6 +175,8 @@ class OpenCodeSessionStore(QObject):
     agentStateChanged: Signal = Signal(str, str)  # sessionID, AgentState value
     permissionAsked: Signal = Signal(dict)  # Permission.Request payload
     permissionResolved: Signal = Signal(str, str)  # sessionID, requestID
+    formAsked: Signal = Signal(dict)  # Form.Info payload (agent question form)
+    formResolved: Signal = Signal(str, str)  # sessionID, formID
     sessionListChanged: Signal = Signal()
     connectionChanged: Signal = Signal(str)  # SSE worker connection state
     storeError: Signal = Signal(str)
@@ -201,6 +214,7 @@ class OpenCodeSessionStore(QObject):
         self._child_list_cache: dict[str, list[dict[str, Any]]] = {}
 
         self._permissions: dict[str, dict[str, dict[str, Any]]] = {}
+        self._forms: dict[str, dict[str, dict[str, Any]]] = {}
         self._running: set[str] = set()
         self._agent_state: dict[str, AgentState] = {}
 
@@ -231,6 +245,9 @@ class OpenCodeSessionStore(QObject):
             "session.idle": self._on_execution_finished,
             "permission.asked": self._on_permission_asked,
             "permission.replied": self._on_permission_replied,
+            "form.created": self._on_form_created,
+            "form.replied": self._on_form_resolved,
+            "form.cancelled": self._on_form_resolved,
             "session.created": self._on_sessions_dirty,
             "session.deleted": self._on_sessions_dirty,
             "session.renamed": self._on_sessions_dirty,
@@ -309,21 +326,22 @@ class OpenCodeSessionStore(QObject):
         session_id: str,
         *,
         force: bool = False,
-        prefetched: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+        prefetched: tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]
+        | None = None,
     ) -> None:
         """Fetch history while buffering concurrent SSE events, then replay.
 
-        ``prefetched`` (messages, permissions) lets a background fetcher hand
-        over REST results so the main thread only does local work.
+        ``prefetched`` (messages, permissions, forms) lets a background fetcher
+        hand over REST results so the main thread only does local work.
         """
         if session_id in self._loaded and not force:
             return
         self._loading[session_id] = True
         buffer = self._buffer.setdefault(session_id, deque(maxlen=BUFFER_LIMIT))
         if prefetched is not None:
-            history, prefetched_permissions = prefetched
+            history, prefetched_permissions, prefetched_forms = prefetched
         else:
-            prefetched_permissions = None
+            prefetched_permissions = prefetched_forms = None
             try:
                 history = self._client.list_messages(session_id)
             except Exception as exc:
@@ -354,6 +372,19 @@ class OpenCodeSessionStore(QObject):
                 self.permissionAsked.emit(req)
         except Exception as exc:
             self.storeError.emit(f"permission fetch failed for {session_id}: {exc}")
+        # ...and the same for pending forms (the agent may have asked already).
+        try:
+            forms = (
+                prefetched_forms
+                if prefetched_forms is not None
+                else self._client.list_forms(session_id)
+            )
+            for form in forms:
+                if form.get("id"):
+                    self._forms.setdefault(session_id, {})[form["id"]] = form
+                    self.formAsked.emit(form)
+        except Exception as exc:
+            self.storeError.emit(f"form fetch failed for {session_id}: {exc}")
         self._seed_agent_state(session_id)
         self.historyLoaded.emit(session_id)
 
@@ -457,10 +488,34 @@ class OpenCodeSessionStore(QObject):
             self.permissionResolved.emit(session_id, request_id)
             self._update_agent_state(session_id)
 
+    def pending_forms(self, session_id: str) -> list[dict[str, Any]]:
+        return list(self._forms.get(session_id, {}).values())
+
+    def reply_form(self, session_id: str, form_id: str, answer: dict[str, Any]) -> None:
+        self._client.reply_form(session_id, form_id, answer)
+        # optimistic: form.replied usually loops back over SSE, but do not wait
+        bucket = self._forms.get(session_id, {})
+        if bucket.pop(form_id, None) is not None:
+            self.formResolved.emit(session_id, form_id)
+            self._update_agent_state(session_id)
+
     def agent_state(self, session_id: str) -> AgentState:
         return self._agent_state.get(session_id, AgentState.IDLE)
 
     # -------------------------------------------------------------- events
+    @staticmethod
+    def _event_session_id(event: dict[str, Any]) -> str:
+        """Session routing for any event type.
+
+        CAREFUL: ``form.created`` carries NO top-level ``data.sessionID`` -
+        the whole payload (including the session id) nests under
+        ``data.form``; without the fallback the event would escape buffering
+        and session filtering entirely (verified live on v2.6.4).
+        """
+        data = event.get("data") or {}
+        sid = data.get("sessionID") or (data.get("form") or {}).get("sessionID")
+        return str(sid or "")
+
     def _on_raw_event(self, event: dict[str, Any]) -> None:
         event_id = event.get("id")
         if event_id:
@@ -473,7 +528,7 @@ class OpenCodeSessionStore(QObject):
             location = event.get("location") or {}
             if location.get("directory") and location["directory"] != self._directory:
                 return
-        sid = (event.get("data") or {}).get("sessionID")
+        sid = self._event_session_id(event)
         if sid and self._loading.get(sid):
             # history load in flight: buffer, merge after the snapshot is applied
             self._buffer.setdefault(sid, deque(maxlen=BUFFER_LIMIT)).append(event)
@@ -491,7 +546,7 @@ class OpenCodeSessionStore(QObject):
         if handler is None:
             return
         data = event.get("data") or {}
-        sid = data.get("sessionID") or ""
+        sid = self._event_session_id(event)
         try:
             handler(sid, data, event)
         except Exception as exc:
@@ -765,6 +820,25 @@ class OpenCodeSessionStore(QObject):
             self.permissionResolved.emit(sid, rid)
         self._update_agent_state(sid)
 
+    def _on_form_created(self, _sid: str, data: dict[str, Any], _e: dict[str, Any]) -> None:
+        # sid arrives empty here for form.created (payload nests under "form");
+        # _process resolved the real one via _event_session_id for routing,
+        # but re-derive defensively for the state mutation below.
+        form = data.get("form") or {}
+        sid = str(form.get("sessionID") or "")
+        fid = str(form.get("id") or "")
+        if not fid or not sid:
+            return
+        self._forms.setdefault(sid, {})[fid] = form
+        self.formAsked.emit(form)
+        self._update_agent_state(sid)
+
+    def _on_form_resolved(self, sid: str, data: dict[str, Any], _e: dict[str, Any]) -> None:
+        fid = str(data.get("id") or "")
+        if fid and self._forms.get(sid, {}).pop(fid, None) is not None:
+            self.formResolved.emit(sid, fid)
+        self._update_agent_state(sid)
+
     def _on_sessions_dirty(self, *_args: Any) -> None:
         self._session_cache = None
         self.sessionListChanged.emit()
@@ -798,6 +872,8 @@ class OpenCodeSessionStore(QObject):
     def _update_agent_state(self, sid: str) -> None:
         if self._permissions.get(sid):
             state = AgentState.WAITING_PERMISSION
+        elif self._forms.get(sid):
+            state = AgentState.WAITING_FORM
         elif sid in self._running:
             state = AgentState.RUNNING
         else:

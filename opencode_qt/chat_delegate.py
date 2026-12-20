@@ -7,7 +7,8 @@ Layout model: each block renders as an optional header row (collapse marker,
 title, status chip, copy icon) plus a body drawn from a per-block
 ``QTextDocument`` (markdown + Pygments for TEXT, colored ``+/-`` lines with
 word-level emphasis for DIFF; TOOL bodies paint by the mapper's ``language``
-presentation tag - shell commands get bash highlighting; monospace
+presentation tag - shell commands get bash highlighting, question bodies get
+picked options in green; monospace
 preformatted otherwise). Collapsed blocks show the header only; SUBAGENT
 children are indented recursively.
 
@@ -737,6 +738,26 @@ class RecursiveCardDelegate(QStyledItemDelegate):
                     doc.setHtml(wrap + pre + out_html + "</div>")
                 else:
                     doc.setHtml(wrap + pre + "</div>")
+            elif block.language == "question":
+                # C21: question tool - picked options green, unpicked dimmed,
+                # the header/question lines keep the plain text color
+                ok = "#3fb950" if dark else "#1a7f37"
+                muted = _mix(self._c(option, "Text"), self._c(option, "Base"), 0.45).name()
+                rows: list[str] = []
+                for line in block.text.splitlines():
+                    safe = html_mod.escape(line.replace("\t", "    "))
+                    body = line.lstrip()
+                    if body.startswith("✓"):
+                        safe = f'<font color="{ok}">{safe}</font>'
+                    elif body.startswith("·"):
+                        safe = f'<font color="{muted}">{safe}</font>'
+                    rows.append(safe or "&nbsp;")
+                doc.setHtml(
+                    wrap
+                    + '<pre style="font-family:monospace; white-space:pre-wrap">'
+                    + "\n".join(rows)
+                    + "</pre></div>"
+                )
             else:
                 html, pairs = linkify_paths(
                     escaped_pre(block.text), self._base_dir, self._c(option, "Highlight").name()

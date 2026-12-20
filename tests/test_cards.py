@@ -34,6 +34,7 @@ def _tool(
     status: str = "completed",
     input: dict[str, Any] | None = None,
     output: str = "ok",
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "type": "tool",
@@ -44,7 +45,7 @@ def _tool(
             "status": status,
             "input": input or {},
             "content": [{"type": "text", "text": output}],
-            "metadata": {},
+            "metadata": meta or {},
         },
     }
 
@@ -628,3 +629,104 @@ def test_card_fold_digest_skips_satellites():
     )
     turn = build_cards([units_only])[-1]
     assert turn.collapsed and turn.summary.split("  ·  ")[0] == "6 commands"
+
+
+# ------------------------------------------------------- questions (C21)
+_Q_ONE: dict[str, Any] = {
+    "header": "P3",
+    "question": "Pick?",
+    "options": [
+        {"label": "One", "description": "first opt"},
+        {"label": "Two"},
+    ],
+}
+_Q_MULTI: dict[str, Any] = {
+    "header": "PM",
+    "question": "Pick many?",
+    "multiple": True,
+    "options": [{"label": "X"}, {"label": "Y"}],
+}
+
+
+def _q_tool(
+    questions: list[dict[str, Any]],
+    answers: list[Any] | None = None,
+    status: str = "completed",
+    tid: str = "call_q",
+) -> dict[str, Any]:
+    """The real server shape (executed:false, boilerplate output, answers meta)."""
+    return {
+        "type": "tool",
+        "id": tid,
+        "name": "question",
+        "executed": False,
+        "state": {
+            "status": status,
+            "input": {"questions": questions},
+            "content": [
+                {"type": "text", "text": 'User has answered your questions: "Pick?"="Two".'}
+            ],
+            "metadata": {"answers": answers or [], "truncated": False},
+        },
+    }
+
+
+def test_question_tool_reads_as_dialog():
+    turn = build_cards([_assistant(content=[_q_tool([_Q_ONE], [["One"]])])])[-1]
+    blk = next(b for b in turn.blocks if b.kind is BlockKind.TOOL)
+    assert blk.title == "question: P3"
+    assert blk.language == "question"
+    assert "P3: Pick?" in blk.text
+    assert "  ✓ One  — first opt" in blk.text
+    assert "  · Two" in blk.text
+    assert "User has answered" not in blk.text, "boilerplate output replaced by marks"
+    assert "{" not in blk.text, "no JSON dump for a known family"
+
+
+def test_question_multi_and_typed_answers():
+    turn = build_cards(
+        [_assistant(content=[_q_tool([_Q_ONE, _Q_MULTI], [["typed!"], ["X", "Y"]])])]
+    )[-1]
+    blk = next(b for b in turn.blocks if b.kind is BlockKind.TOOL)
+    assert blk.title == "questions (2)"
+    assert "PM: Pick many?" in blk.text
+    assert "  ✓ X" in blk.text and "  ✓ Y" in blk.text
+    assert "  · One" in blk.text, "unpicked options stay visible"
+    assert "  ✓ typed!" in blk.text, "an answer matching no option gets its own line"
+
+
+def test_question_pending_stays_expanded_with_open_options():
+    turn = build_cards([_assistant(content=[_q_tool([_Q_ONE], None, status="running")])])[-1]
+    blk = next(b for b in turn.blocks if b.kind is BlockKind.TOOL)
+    assert blk.title.endswith("  ⋯"), "running marker"
+    assert blk.status == "running" and not blk.collapsed, "the live question stays visible"
+    assert "  · One" in blk.text and "✓" not in blk.text, "nothing marked yet"
+
+
+def test_question_bucket_in_group_and_turn_summary():
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": "plan"},
+        _tool("t1", "shell", input={"command": "ls"}),
+        _tool("t2", "shell", input={"command": "pwd"}),
+        _q_tool([_Q_ONE], [["One"]]),
+        {"type": "text", "text": "done"},
+    ]
+    turn = build_cards([_assistant(content=content)])[-1]
+    group = next(b for b in turn.blocks if b.kind is BlockKind.ACTIVITY)
+    assert group.title == "2 commands, 1 question"
+    assert turn.summary.startswith("2 commands, 1 question  ·  done")
+
+
+def test_question_two_questions_plural_bucket():
+    content = [
+        _tool("t1", "shell", input={"command": "ls"}),
+        _q_tool([_Q_ONE, _Q_MULTI], [["One"], ["X"]]),
+    ]
+    turn = build_cards([_assistant(content=content)])[-1]
+    group = next(b for b in turn.blocks if b.kind is BlockKind.ACTIVITY)
+    assert group.title == "1 command, 1 question"  # second call = ONE tool unit
+    # a run of TWO question calls pluralizes:
+    content2 = [_q_tool([_Q_ONE], [["One"]], tid="a"), _q_tool([_Q_MULTI], [["X"]], tid="b")]
+    turn2 = build_cards([_assistant(content=content2)])[-1]
+    group2 = next(b for b in turn2.blocks if b.kind is BlockKind.ACTIVITY)
+    assert group2.title == "2 questions"
