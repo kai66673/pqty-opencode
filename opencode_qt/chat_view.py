@@ -140,6 +140,15 @@ class ChatListView(QListView):
         _ = self._older_restore_timer.timeout.connect(self._restore_anchor)
         _ = self.model().rowsAboutToBeInserted.connect(self._capture_anchor)
         _ = self.model().modelReset.connect(self._clear_anchor)
+        # card focus (currentIndex): rows spliced by a page apply shift it by
+        # RAW ROW position - the re-key branch (insert prefix at 1, then
+        # remove stub head at 0) nets out on a different card. Remember which
+        # card current was BEFORE Qt's row bookkeeping touches it, re-map in
+        # the deferred slot (item focus exists despite NoSelection: the
+        # Up/Down cursor walks it, and the user calls it the card focus).
+        self._focus_lost_id: str = ""
+        _ = self.model().rowsAboutToBeInserted.connect(self._capture_focus_card)
+        _ = self.model().rowsAboutToBeRemoved.connect(self._capture_focus_card)
         # C10: the delegate's layout cache must cover the live working set -
         # a budget below the row count makes the LRU evict layouts QListView
         # is about to ask for again (thrash + resize storms). Just re-aim the
@@ -308,6 +317,38 @@ class ChatListView(QListView):
     def _clear_anchor(self, *_: Any) -> None:
         self._anchor_ids = []
         self._anchor_top_px = 0
+        self._focus_lost_id = ""
+
+    def _capture_focus_card(self, _parent: QModelIndex, _first: int, _last: int) -> None:
+        """A splice is starting: remember WHICH CARD held currentIndex before
+        any row bookkeeping (QListView shifts current by raw rows, which lands
+        wrong when the diff both inserts above and removes it). The remove
+        signal complements diffs that only remove."""
+        if self._focus_lost_id:
+            return
+        cur = self.currentIndex()
+        if not cur.isValid():
+            return
+        cards = self._controller.model.cards()
+        if not 0 <= cur.row() < len(cards):
+            return
+        self._focus_lost_id = cards[cur.row()].id
+        self._older_restore_timer.start()  # coalesces with the anchor restore
+
+    def _restore_focus_card(self, saved_id: str) -> None:
+        model = self._controller.model
+        cards = model.cards()
+        cur = self.currentIndex()
+        if cur.isValid() and 0 <= cur.row() < len(cards):
+            landed = cards[cur.row()]
+            if landed.id == saved_id or saved_id in landed.message_ids:
+                return  # the shift landed right (a plain prepend auto-shifts)
+        for row, card in enumerate(cards):
+            if card.id == saved_id or saved_id in card.message_ids:
+                self.setCurrentIndex(model.index(row, 0))
+                return
+        # the focused card is gone from the window entirely: no faithful
+        # mapping exists, leave whatever QListView decided alone
 
     def _restore_anchor(self) -> None:
         """Put the anchor card back where it was: QListView keeps the scrollbar
@@ -316,6 +357,12 @@ class ChatListView(QListView):
         settled after the view lays the new rows out, hence the deferred call.
         A candidate list covers the one structural exception: the window's
         head card re-keys when an older page merges it into its turn."""
+        fid = self._focus_lost_id
+        self._focus_lost_id = ""
+        if fid:
+            # focus first: its EnsureVisible drift loses against the anchor
+            # position applied just below
+            self._restore_focus_card(fid)
         ids, top_px = self._anchor_ids, self._anchor_top_px
         self._anchor_ids = []
         self._anchor_top_px = 0

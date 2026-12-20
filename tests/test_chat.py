@@ -2541,6 +2541,10 @@ def test_up_key_at_giant_head_card_bottom_still_fetches(qapp: QApplication) -> N
     view.keyPressEvent(up)
     assert _settle(rig, lambda: model.rowCount() == 400), "a stuck press still loads"
     assert view.can_load_older() is True, "the fake walk needs one more page"
+    fcard = model.card_at(view.currentIndex().row())
+    assert fcard is not None and "msg_big" in fcard.message_ids, (
+        "the re-key prepend must re-map card focus onto the merged turn card"
+    )
 
     # from there navigation walks normally again (current shifted down with
     # the prepend); reaching the top by wheel-style jump pulls the last page
@@ -2567,3 +2571,73 @@ def test_mid_window_key_navigation_never_prefetches(qapp: QApplication) -> None:
 
     assert rig.model.rowCount() == 200, "no page from middle navigation"
     assert not calls, "the gate stayed closed mid-window"
+
+
+def test_rekeyed_head_prepend_keeps_card_focus(qapp: QApplication) -> None:
+    """Card focus (currentIndex - item focus exists despite NoSelection, the
+    Up/Down cursor walks it) must follow the card across a re-key prepend:
+    QListView shifts by RAW rows, and the re-key diff (insert prefix at 1,
+    remove stub at 0) nets the cursor onto a different card. The view must
+    re-map it to the merged turn card."""
+    turn_hist: list[dict[str, object]] = [
+        {"id": "msg_u1", "type": "user", "text": "one", "time": {"created": 10}},
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 11},
+            "content": [{"type": "text", "text": "part 1"}],
+        },
+        {
+            "id": "msg_a2",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 12},
+            "content": [{"type": "text", "text": "part 2"}],
+        },
+        {
+            "id": "msg_a3",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 13},
+            "content": [{"type": "text", "text": "part 3"}],
+        },
+        {"id": "msg_u2", "type": "user", "text": "two", "time": {"created": 20}},
+    ]
+    rig = Rig(qapp, history=turn_hist)  # type: ignore[arg-type]
+    rig.store.load_session("ses_1", force=True, window=3)  # head stub: [a2, a3]
+    model, view = rig.model, rig.view
+    assert [c.id for c in model.cards()] == ["msg_a2", "msg_u2"]
+    view.setCurrentIndex(model.index(0, 0))  # card focus on the stub head
+
+    assert rig.controller.load_older() == 2
+
+    QTest.qWait(80)
+    rig.app.processEvents()
+    cur = view.currentIndex()
+    assert cur.isValid(), "the card focus must not be dropped"
+    card = model.card_at(cur.row())
+    assert card is not None and card.id == "msg_a1", "focus follows the stub into its merged card"
+    assert "msg_a2" in card.message_ids
+
+
+def test_plain_prepend_keeps_card_focus_on_the_same_card(qapp: QApplication) -> None:
+    """The view's focus re-map must not interfere with the shift QListView
+    performs correctly itself: a pure head insertion walks currentIndex by the
+    page size and the cursor lands on the SAME card it started on."""
+    rig = Rig(qapp, history=long_history(250))
+    rig.view.setCurrentIndex(rig.model.index(0, 0))
+    head = rig.model.card_at(0)
+    assert head is not None and head.id == "msg_h50"
+
+    assert rig.controller.load_older() == 50
+
+    QTest.qWait(80)
+    rig.app.processEvents()
+    cur = rig.view.currentIndex()
+    assert cur.row() == 50
+    card = rig.model.card_at(cur.row())
+    assert card is not None and card.id == "msg_h50"
