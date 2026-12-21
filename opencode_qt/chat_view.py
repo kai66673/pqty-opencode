@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from .cards import MessageCard
-from .chat_controller import ChatController
+from .chat_controller import HEAD_ABSORB_MAX, ChatController
 from .chat_delegate import RecursiveCardDelegate
 from .chat_model import iter_blocks
 
@@ -51,9 +51,11 @@ OLDER_PREFETCH_PX = 600
 #: re-anchor after it lands); 0ms variants proved flaky under a busy view
 OLDER_LOAD_DEBOUNCE_MS = 25
 #: how many card ids from the top edge act as anchor candidates when an older
-#: page re-keys the window's head card (C16: a mid-turn window start merges
-#: into the turn's first card); the first candidate still present wins
-_ANCHOR_CANDIDATES = 4
+#: page re-keys / swallows the window's head cards (C16: a mid-turn window
+#: start merges into the turn's first card, and a boundary interlude card in
+#: front of that stub is swallowed with it); the first candidate still present
+#: wins, so the list must outlast the widest swallow the controller accepts
+_ANCHOR_CANDIDATES = HEAD_ABSORB_MAX + 2
 
 
 class ChatListView(QListView):
@@ -146,9 +148,35 @@ class ChatListView(QListView):
         # card current was BEFORE Qt's row bookkeeping touches it, re-map in
         # the deferred slot (item focus exists despite NoSelection: the
         # Up/Down cursor walks it, and the user calls it the card focus).
+        # ``_focus_captured`` = "this diff already recorded its card" (a diff
+        # splices several times; only the first mutation sees the unshifted
+        # row); ``_focus_lost_id`` = the card the deferred slot still owes a
+        # re-map to. The two must stay independent: sharing one field made a
+        # previous burst's pending id swallow the NEXT diff's capture (a chained
+        # page apply remapped a stale card - the "focus jumps to an older card"
+        # report), and ``_focus_resolves`` keeps that target while it still
+        # exists (directly or inside a merged card) instead of letting a later
+        # diff overwrite it with whatever row Qt parked at the removal site.
         self._focus_lost_id: str = ""
+        self._focus_captured: bool = False
+        self._focus_from_reset: bool = False
+        # one capture per DIFF, not per debounce window: the controller brackets
+        # every diff it writes into the model, so back-to-back diffs (a forced
+        # re-load straight into a page apply) each get a fresh capture while the
+        # several row mutations of ONE diff keep the first one
+        _ = self._controller.diffStarted.connect(self._begin_diff_capture)
         _ = self.model().rowsAboutToBeInserted.connect(self._capture_focus_card)
         _ = self.model().rowsAboutToBeRemoved.connect(self._capture_focus_card)
+        # The fallback diff (mid-list divergence) and any forced re-load do a
+        # full modelReset: QListView throws currentIndex away and parks the
+        # scrollbar wherever it likes - the read position AND the card focus
+        # both die with it. Take one last snapshot while the rows are alive and
+        # re-apply it in the same deferred slot used for page applies: cards
+        # that survived the reset by id keep their reader (a session switch
+        # matches nothing and stays the clean jump it should be).
+        self._reset_snapshot: tuple[list[str], int, str] | None = None
+        _ = self.model().modelAboutToBeReset.connect(self._capture_reset_snapshot)
+        _ = self.model().modelReset.connect(self._rearm_after_reset)
         # C10: the delegate's layout cache must cover the live working set -
         # a budget below the row count makes the LRU evict layouts QListView
         # is about to ask for again (thrash + resize storms). Just re-aim the
@@ -298,51 +326,126 @@ class ChatListView(QListView):
             return
         if first >= self.model().rowCount() - 1:
             return  # tail append: the read position does not move
-        # a scrollbar jump invalidates the view's row-coordinate table until
-        # the next layout pass - probing without it can miss every row
-        # (empirically indexAt -> -1 right after a programmatic setValue)
-        _ = self.doItemsLayout()
+        ids, top_px = self._visible_read()
+        if not ids:
+            return
+        self._anchor_ids, self._anchor_top_px = ids, top_px
+
+    def _visible_read(self, refresh: bool = True) -> tuple[list[str], int]:
+        """The read position as it currently stands on screen: candidate card
+        ids from the top visible card down, plus that card's top offset (its
+        viewport-relative y). ``refresh`` re-runs the layout first: a scrollbar
+        jump invalidates the view's row-coordinate table until the next layout
+        pass - probing without it can miss every row (empirically indexAt -> -1
+        right after a programmatic setValue). A reset snapshot needs no
+        refresh (nothing moved yet) and must not trigger a layout with the
+        model mid-reset."""
+        if refresh:
+            _ = self.doItemsLayout()
         vp = self.viewport().rect()
         row = self.indexAt(QPoint(vp.left() + 24, vp.top() + 4)).row()
         if row < 0:  # a card edge under the probe: try the center
             row = self.indexAt(vp.center()).row()  # PySide6 stubs want an arg
         if row < 0:
-            return
+            return [], 0
         cards = self._controller.model.cards()
-        self._anchor_ids = [c.id for c in cards[row : row + _ANCHOR_CANDIDATES]]
-        if not self._anchor_ids:
+        ids = [c.id for c in cards[row : row + _ANCHOR_CANDIDATES]]
+        if not ids:
+            return [], 0
+        return ids, self.visualRect(self.model().index(row, 0)).top()
+
+    def _focused_card_id(self) -> str:
+        """Which card holds currentIndex ("" when nothing is focused)."""
+        cur = self.currentIndex()
+        if not cur.isValid():
+            return ""
+        cards = self._controller.model.cards()
+        if not 0 <= cur.row() < len(cards):
+            return ""
+        return cards[cur.row()].id
+
+    def _capture_reset_snapshot(self) -> None:
+        """``modelAboutToBeReset``: this is the last moment the old rows - and
+        with them the read position and the focused card - still exist. A view
+        pinned to the tail follows new messages instead of holding a read
+        position, so only the card focus is kept there."""
+        ids, top_px = ([], 0) if self._is_pinned() else self._visible_read(refresh=False)
+        fid = self._focused_card_id()
+        self._reset_snapshot = (ids, top_px, fid) if ids or fid else None
+
+    def _rearm_after_reset(self, *_: Any) -> None:
+        """``modelReset`` already ran and ``_clear_anchor`` wiped the live
+        state (connection order guarantees this handler follows it): hand the
+        snapshot to the deferred restore slot, which identifies everything by
+        card id so it works against the rebuilt list."""
+        if self._reset_snapshot is None:
             return
-        self._anchor_top_px = self.visualRect(self.model().index(row, 0)).top()
+        ids, top_px, fid = self._reset_snapshot
+        self._reset_snapshot = None
+        self._anchor_ids, self._anchor_top_px = ids, top_px
+        if fid:
+            # a reset-fallback focus restore must not override a focus the user
+            # (or a test) set deliberately right after the reset: it only has
+            # to catch the case Qt leaves nothing - an invalid currentIndex
+            self._focus_lost_id, self._focus_from_reset = fid, True
+        self._older_restore_timer.start()
 
     def _clear_anchor(self, *_: Any) -> None:
         self._anchor_ids = []
         self._anchor_top_px = 0
         self._focus_lost_id = ""
+        self._focus_captured = False
+        self._focus_from_reset = False
+
+    def _begin_diff_capture(self) -> None:
+        """The controller is starting one diff: re-arm the card-focus capture.
+        One diff may splice several times (insert the prefix, then drop the
+        swallowed head cards) - only its first mutation records the card."""
+        self._focus_captured = False
+
+    def _focus_resolves(self) -> bool:
+        """Does the card id captured for the pending re-map still name a card -
+        directly or as a message inside a merged turn card? While it does, it is
+        the faithful target: a chained page apply (several diffs before the
+        deferred slot runs) must not replace it with whatever row Qt parked at
+        the removal position - that is how the cursor ended up many turns away
+        from the card the reader was on."""
+        if not self._focus_lost_id:
+            return False
+        return any(
+            card.id == self._focus_lost_id or self._focus_lost_id in card.message_ids
+            for card in self._controller.model.cards()
+        )
 
     def _capture_focus_card(self, _parent: QModelIndex, _first: int, _last: int) -> None:
         """A splice is starting: remember WHICH CARD held currentIndex before
         any row bookkeeping (QListView shifts current by raw rows, which lands
         wrong when the diff both inserts above and removes it). The remove
         signal complements diffs that only remove."""
-        if self._focus_lost_id:
+        if self._focus_captured or self._focus_resolves():
             return
-        cur = self.currentIndex()
-        if not cur.isValid():
+        fid = self._focused_card_id()
+        if not fid:
             return
-        cards = self._controller.model.cards()
-        if not 0 <= cur.row() < len(cards):
-            return
-        self._focus_lost_id = cards[cur.row()].id
+        self._focus_lost_id = fid
+        self._focus_captured = True
+        self._focus_from_reset = False
         self._older_restore_timer.start()  # coalesces with the anchor restore
 
-    def _restore_focus_card(self, saved_id: str) -> None:
+    def _restore_focus_card(self, saved_id: str, only_if_unset: bool = False) -> None:
+        """Point currentIndex back at the card it was on when the change burst
+        started. ``only_if_unset`` (the reset fallback) only fills a hole: a
+        focus set deliberately after the reset outranks the snapshot."""
         model = self._controller.model
         cards = model.cards()
         cur = self.currentIndex()
-        if cur.isValid() and 0 <= cur.row() < len(cards):
-            landed = cards[cur.row()]
-            if landed.id == saved_id or saved_id in landed.message_ids:
-                return  # the shift landed right (a plain prepend auto-shifts)
+        if cur.isValid():
+            if only_if_unset:
+                return
+            if 0 <= cur.row() < len(cards):
+                landed = cards[cur.row()]
+                if landed.id == saved_id or saved_id in landed.message_ids:
+                    return  # the shift landed right (a plain prepend auto-shifts)
         for row, card in enumerate(cards):
             if card.id == saved_id or saved_id in card.message_ids:
                 self.setCurrentIndex(model.index(row, 0))
@@ -357,12 +460,13 @@ class ChatListView(QListView):
         settled after the view lays the new rows out, hence the deferred call.
         A candidate list covers the one structural exception: the window's
         head card re-keys when an older page merges it into its turn."""
-        fid = self._focus_lost_id
-        self._focus_lost_id = ""
+        fid, from_reset = self._focus_lost_id, self._focus_from_reset
+        self._focus_lost_id, self._focus_from_reset = "", False
+        self._focus_captured = False
         if fid:
             # focus first: its EnsureVisible drift loses against the anchor
             # position applied just below
-            self._restore_focus_card(fid)
+            self._restore_focus_card(fid, only_if_unset=from_reset)
         ids, top_px = self._anchor_ids, self._anchor_top_px
         self._anchor_ids = []
         self._anchor_top_px = 0

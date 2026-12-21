@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from .cards import BlockKind, BlockNode, MessageCard
 from .chat_model import CardListModel, iter_blocks
@@ -39,6 +39,16 @@ from .store import OpenCodeSessionStore
 logger = logging.getLogger(__name__)
 
 REFRESH_DEBOUNCE_MS = 70
+
+#: how many window-head cards one older page may swallow: a boundary interlude
+#: card (compaction/synthetic standing alone at the window head) plus the turn
+#: stub behind it fold into the page's trailing turn card, and an interlude-heavy
+#: boundary (a run that opened with several injected/compaction records, a
+#: compaction mid-run) swallows more - probes on QMN-shaped corpora measured k up
+#: to 3, so the cap sits well above that. Beyond the cap the shape is treated as
+#: a real re-shuffle and goes through the fallback reset, and the view sizes its
+#: read-anchor candidate list from the same number (chat_view._ANCHOR_CANDIDATES).
+HEAD_ABSORB_MAX = 6
 
 
 def card_revision(card: MessageCard) -> int:
@@ -69,6 +79,14 @@ def card_revision(card: MessageCard) -> int:
 
 class ChatController(QObject):
     model: CardListModel
+    #: a model-change burst is being written into the model (exactly one diff):
+    #: the view brackets its per-card bookkeeping (the card-focus capture) on
+    #: these instead of guessing diff boundaries from the row signals - ONE diff
+    #: splices several times (insert the prefix, drop the swallowed head cards),
+    #: while two diffs can also land back-to-back inside one debounce window
+    #: (a re-load immediately followed by a page apply).
+    diffStarted: Signal = Signal()
+    diffFinished: Signal = Signal()
 
     def __init__(self, store: OpenCodeSessionStore, *, parent: Any | None = None) -> None:
         super().__init__(parent)
@@ -251,7 +269,11 @@ class ChatController(QObject):
         self._dirty = False
         cards = self._rebuild()
         revisions = {card.id: card_revision(card) for card in cards}
-        self._apply_diff(cards, revisions)
+        self.diffStarted.emit()
+        try:
+            self._apply_diff(cards, revisions)
+        finally:
+            self.diffFinished.emit()
 
     def _apply_diff(self, cards: list[MessageCard], revisions: dict[str, int]) -> None:
         model = self.model
@@ -294,51 +316,68 @@ class ChatController(QObject):
 
     def _apply_prepended(self, cards: list[MessageCard], revisions: dict[str, int]) -> bool:
         """Structural pass for older pages: the old card run must survive as a
-        contiguous block inside the new list (ids unique per rebuild, so at
-        most one offset matches). The single tolerated exception is a RE-KEYED
-        head: the window started mid-turn, and an older page merges that stub
-        into the turn's real first card (card ids follow the first message).
+        contiguous block inside the new list (ids unique per rebuild, so the
+        matching offset is unique). The tolerated exception is a RE-KEYED HEAD
+        RUN: the window started mid-run, and the older page merges that head
+        region into the run's real first card (card ids follow the first
+        message, so the head cards re-key or disappear).
+
+        The swallowed run can be wider than one card: a boundary interlude
+        card (``compaction``/``synthetic`` that stood alone because the window
+        opened there) plus the turn stub behind it BOTH fold into the page's
+        trailing turn card - the merged card carries every swallowed message
+        id, which is the proof used below. Missing that shape (and the earlier
+        code only tolerated a single head card) forced the fallback diff into a
+        full modelReset: the view then lost the card focus (``currentIndex``
+        cannot survive a reset) and the read position jumped - the user saw it
+        as "focus disappears when the top card is an interlude card".
 
         Handles prepend and prepend+tail-append (a streaming flush landing in
         the same debounce window as the page). Returns False for any other
         shape - the caller then falls back to the prefix diff/reset.
         """
         model = self.model
-        old_ids = [c.id for c in model.cards()]
+        old_cards = model.cards()
+        old_ids = [c.id for c in old_cards]
         new_ids = [c.id for c in cards]
         n = len(old_ids)
-        if n == 0 or new_ids == old_ids or len(new_ids) < n - 1:
+        if n == 0 or new_ids == old_ids or len(new_ids) < n - HEAD_ABSORB_MAX:
             return False
-        j, drop_head = -1, 0
-        for cand in range(len(new_ids) - n + 1):
-            if new_ids[cand : cand + n] == old_ids:
-                j, drop_head = cand, 0
-                break
-        if j < 0 and n >= 2:
-            m = n - 1
-            for cand in range(len(new_ids) - m + 1):
-                if new_ids[cand : cand + m] == old_ids[1:]:
-                    j, drop_head = cand, 1
-                    break
+        # ids unique -> the position of the first surviving card pins the offset
+        pos = {cid: i for i, cid in enumerate(new_ids)}
+        j, swallow = -1, 0
+        for k in range(0, min(n - 1, HEAD_ABSORB_MAX) + 1):
+            cand = pos.get(old_ids[k])
+            if cand is None or new_ids[cand : cand + n - k] != old_ids[k:]:
+                continue
+            if k and not self._head_gone(cards[cand - 1] if cand else None, old_cards[:k], pos):
+                continue  # a mid-list reshuffle, not a boundary merge -> reset
+            j, swallow = cand, k
+            break
         if j < 0:
             return False
 
         prefix = cards[:j]
-        tail = cards[j + n :] if not drop_head else cards[j + n - 1 :]
-        if not drop_head:
+        tail = cards[j + n - swallow :]
+        if not swallow:
             model.insert_rows(0, prefix, revisions)
         else:
-            # insert the older cards + merged turn card just after the stub,
-            # then drop the stub head (its content now lives in the merged card)
-            model.insert_rows(1, prefix, revisions)
+            # put the older cards (+ the merged run card) behind the first
+            # swallowed head card, then drop the swallowed heads: their content
+            # either lives inside the merged card or is gone from the session
+            if prefix:
+                model.insert_rows(1, prefix, revisions)
             model.remove_rows(0, 1)
+            if swallow > 1:
+                # what is left of the swallowed run sits right behind the prefix
+                model.remove_rows(len(prefix), swallow - 1)
         if tail:
             model.append_rows(tail, revisions)
 
         # content edits can ride along with the page: re-check the surviving run
         touched: list[int] = []
-        for i in range(drop_head, n):
-            row = j + i - drop_head
+        for i in range(swallow, n):
+            row = j + i - swallow
             cid = old_ids[i]
             if cid in revisions and revisions[cid] != model.revision_of(cid):
                 model.replace_row(row, cards[row], revisions[cid])
@@ -346,6 +385,25 @@ class ChatController(QObject):
         if touched:
             model.touch_rows(touched)
         return True
+
+    @staticmethod
+    def _head_gone(
+        merged: MessageCard | None, gone: list[MessageCard], pos: dict[str, int]
+    ) -> bool:
+        """Why the swallowed head run may simply be dropped from the rows:
+        either the card sitting immediately before the surviving run absorbed
+        it (the mapper appends interlude and turn-stub message ids to the open
+        card it folds them into), or those card ids are gone from the whole
+        rebuilt list (a pending record that resolved, a message that left the
+        session). Anything else means an id moved somewhere mid-list - a real
+        reshuffle, which must go through the reset path instead of silently
+        dropping rows."""
+        if all(card.id not in pos for card in gone):
+            return True
+        if merged is None or merged.role != "assistant" or not merged.message_ids:
+            return False
+        carried = set(merged.message_ids)
+        return all(card.id in carried for card in gone)
 
     # -- delegate callbacks -----------------------------------------------------
     def toggle_collapse(self, block_id: str) -> None:

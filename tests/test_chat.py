@@ -24,6 +24,7 @@ from opencode_qt import (
     chat_delegate,
     iter_blocks,
 )
+from opencode_qt import store as store_mod
 from opencode_qt.chat_delegate import (
     _MD_HTML_LIMIT,
     CACHE_LIMIT,
@@ -2641,3 +2642,310 @@ def test_plain_prepend_keeps_card_focus_on_the_same_card(qapp: QApplication) -> 
     assert cur.row() == 50
     card = rig.model.card_at(cur.row())
     assert card is not None and card.id == "msg_h50"
+
+
+def _boundary_history() -> list[dict[str, object]]:
+    """Injected record at a turn boundary + a turn stub behind it: the window
+    head is a standalone interlude card (see the absorb tests)."""
+    return [
+        {"id": "msg_u0", "type": "user", "text": "zero", "time": {"created": 10}},
+        {
+            "id": "msg_a0",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 11},
+            "content": [{"type": "text", "text": "part one"}],
+        },
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 12},
+            "content": [{"type": "text", "text": "part two"}],
+        },
+        {"id": "msg_syn", "type": "synthetic", "text": "injected context", "time": {"created": 13}},
+        {
+            "id": "msg_a2",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 14},
+            "content": [{"type": "text", "text": "part three"}],
+        },
+        {
+            "id": "msg_a3",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 15},
+            "content": [{"type": "text", "text": "part four"}],
+        },
+        {"id": "msg_idle0", "type": "idle", "time": {"created": 16}},
+        {"id": "msg_u1", "type": "user", "text": "one", "time": {"created": 20}},
+        {
+            "id": "msg_a4",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 21},
+            "content": [{"type": "text", "text": "answer two"}],
+        },
+        {"id": "msg_idle1", "type": "idle", "time": {"created": 22}},
+    ]
+
+
+def _chain_history() -> list[dict[str, object]]:
+    """Twenty records whose window head swallows two head cards at the page
+    boundary, with enough older records left for a second page to follow."""
+
+    def asst(mid: str, created: int, text: str = "answer") -> dict[str, object]:
+        return {
+            "id": mid,
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": created},
+            "content": [{"type": "text", "text": text}],
+        }
+
+    out: list[dict[str, object]] = [
+        {"id": "msg_u0", "type": "user", "text": "q0", "time": {"created": 10}},
+        asst("msg_a0", 11),
+        asst("msg_a1", 12),
+        {"id": "msg_idle0", "type": "idle", "time": {"created": 13}},
+        {"id": "msg_u1", "type": "user", "text": "q1", "time": {"created": 20}},
+        asst("msg_a2", 21),
+        {"id": "msg_syn", "type": "synthetic", "text": "injected", "time": {"created": 22}},
+        asst("msg_a3", 23),
+        {"id": "msg_c2", "type": "compaction", "time": {"created": 24}},
+        asst("msg_a4", 25),
+        {"id": "msg_idle1", "type": "idle", "time": {"created": 26}},
+        {"id": "msg_u2", "type": "user", "text": "q2", "time": {"created": 30}},
+        asst("msg_a5", 31),
+        asst("msg_a6", 32),
+        {"id": "msg_idle2", "type": "idle", "time": {"created": 33}},
+        {"id": "msg_u3", "type": "user", "text": "q3", "time": {"created": 40}},
+        asst("msg_a7", 41),
+        {"id": "msg_syn2", "type": "synthetic", "text": "injected again", "time": {"created": 42}},
+        asst("msg_a8", 43),
+        {"id": "msg_idle3", "type": "idle", "time": {"created": 44}},
+    ]
+    return out
+
+
+def test_older_page_absorbs_interlude_card_and_turn_stub_at_the_boundary(
+    qapp: QApplication,
+) -> None:
+    """The boundary a giant session keeps producing: the window opens ON a
+    boundary interlude record, so that record renders as its own standalone card
+    and the turn stub behind it is a second card. An older page opens that same
+    turn earlier, and the mapper folds the interlude AND the stub into the page's
+    turn card - TWO head cards vanish into one. Tolerating only a single
+    re-keyed head (the original item-10 shape) pushed this into the fallback
+    diff: a modelReset, which throws away the card focus and the read position
+    (the "focus disappears on the interlude card" report)."""
+    boundary_hist: list[dict[str, object]] = [
+        {"id": "msg_u0", "type": "user", "text": "zero", "time": {"created": 10}},
+        {
+            "id": "msg_a0",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 11},
+            "content": [{"type": "text", "text": "part one"}],
+        },
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 12},
+            "content": [{"type": "text", "text": "part two"}],
+        },
+        {"id": "msg_syn", "type": "synthetic", "text": "injected context", "time": {"created": 13}},
+        {
+            "id": "msg_a2",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 14},
+            "content": [{"type": "text", "text": "part three"}],
+        },
+        {
+            "id": "msg_a3",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 15},
+            "content": [{"type": "text", "text": "part four"}],
+        },
+        {"id": "msg_idle0", "type": "idle", "time": {"created": 16}},
+        {"id": "msg_u1", "type": "user", "text": "one", "time": {"created": 20}},
+        {
+            "id": "msg_a4",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 21},
+            "content": [{"type": "text", "text": "answer two"}],
+        },
+        {"id": "msg_idle1", "type": "idle", "time": {"created": 22}},
+    ]
+    rig = Rig(qapp, history=boundary_hist)  # type: ignore[arg-type]
+    # window starts exactly on the injected record: [syn][a2,a3 stub][u1][a4]
+    rig.store.load_session("ses_1", force=True, window=7)
+    assert [c.id for c in rig.model.cards()] == ["msg_syn", "msg_a2", "msg_u1", "msg_a4"]
+    rig.inserted.clear()
+    rig.removed.clear()
+    resets: list[int] = []
+    _ = rig.model.modelReset.connect(lambda: resets.append(1))
+
+    assert rig.controller.load_older() == 3  # [u0, a0, a1]
+
+    assert [c.id for c in rig.model.cards()] == ["msg_u0", "msg_a0", "msg_u1", "msg_a4"]
+    merged = rig.model.card_at(1)
+    assert merged is not None
+    assert merged.message_ids == ["msg_a0", "msg_a1", "msg_syn", "msg_a2", "msg_a3"]
+    assert not resets, "the absorbed head run inserts + removes, never resets"
+    assert rig.inserted == [(1, 2)]
+    assert rig.removed == [(0, 0), (2, 2)], "the swallowed heads drop after the prefix lands"
+
+
+def test_card_focus_follows_a_card_absorbed_at_the_boundary(qapp: QApplication) -> None:
+    """Card focus must follow a card that stopped existing as a row: the turn
+    stub (and the interlude in front of it) both fold into the page's turn card,
+    and currentIndex re-parks on that merged card instead of dying with the
+    removed rows."""
+    rig = Rig(qapp, history=_boundary_history())  # type: ignore[arg-type]
+    rig.store.load_session("ses_1", force=True, window=7)
+    model, view = rig.model, rig.view
+    row = model.row_of("msg_a2")  # the absorbed turn stub
+    assert row == 1
+    view.setCurrentIndex(model.index(row, 0))
+
+    assert rig.controller.load_older() == 3
+
+    assert _settle(rig, lambda: view.currentIndex().row() == 1)
+    card = model.card_at(view.currentIndex().row())
+    assert card is not None and card.id == "msg_a0"
+    assert "msg_a2" in card.message_ids
+
+
+def test_chained_page_applies_keep_the_merged_card_focus(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pages can arrive faster than the debounced re-anchor slot runs (the view
+    prefetches as soon as the head card is visible). The card captured for the
+    first apply still names the reader's card after the second one - it lives on
+    inside the merged turn card - so the second diff must NOT re-capture from the
+    row Qt parked at the removal position: re-capturing there is what dropped the
+    cursor many turns away from where it was reading."""
+    monkeypatch.setattr(store_mod, "HISTORY_WINDOW", 4)  # page size: 4 records
+    rig = Rig(qapp, history=_chain_history())  # type: ignore[arg-type]
+    rig.store.load_session("ses_1", force=True, window=12)
+    model, view = rig.model, rig.view
+    assert [c.id for c in model.cards()] == [
+        "msg_c2",
+        "msg_a4",
+        "msg_u2",
+        "msg_a5",
+        "msg_u3",
+        "msg_a7",
+    ]
+    view.setCurrentIndex(model.index(model.row_of("msg_a4"), 0))
+    resets: list[int] = []
+    _ = model.modelReset.connect(lambda: resets.append(1))
+
+    assert rig.controller.load_older() == 4  # boundary absorb (k=2)
+    assert rig.controller.load_older() == 4  # plain prepend, both before settling
+
+    assert _settle(rig, lambda: view.currentIndex().isValid())
+    card = model.card_at(view.currentIndex().row())
+    assert card is not None and card.id == "msg_a2", "focus stayed with the turn it was in"
+    assert "msg_a4" in card.message_ids
+    assert not resets
+
+
+def test_fallback_model_reset_restores_card_focus_and_read_position(
+    qapp: QApplication,
+) -> None:
+    """Any full reset (the diff's mid-list-divergence fallback, a forced
+    re-load) throws currentIndex away and parks the scrollbar wherever Qt likes -
+    the view snapshots the read position and the focused card while the rows are
+    still alive and re-applies both against the rebuilt list, by card id."""
+    rig = Rig(qapp, history=long_history(300))
+    model, view = rig.model, rig.view
+    view._maybe_load_older = lambda: None  # this test pages nothing: pure reset
+    bar = view.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)  # mid-read: not pinned to the tail
+    assert _settle(rig, lambda: not view._is_pinned())
+    view.doItemsLayout()  # a programmatic setValue desyncs indexAt (see above)
+    vp_h = view.viewport().height()
+    # the read position as the VIEW itself reads it (the very call a reset
+    # snapshot makes): the probe point can miss when a card edge or the 10px
+    # card spacing sits under it - then the center row is the anchor
+    vp = view.viewport().rect()
+    anchor_row = view.indexAt(QPoint(vp.left() + 24, vp.top() + 4)).row()
+    if anchor_row < 0:
+        anchor_row = view.indexAt(vp.center()).row()
+    assert 5 < anchor_row < model.rowCount() - 5, "the mid-list read sits mid-list"
+    anchor_top = view.visualRect(model.index(anchor_row, 0)).top()
+    # (the top probe row may hang 10px above the edge - the snapshot stores that
+    # negative offset and the restore reproduces the very same clipping)
+    assert anchor_top < vp_h, "the anchor card is inside the read"
+    anchor_card = model.card_at(anchor_row)
+    assert anchor_card is not None
+    anchor_id = str(anchor_card.id)
+    focus_row = anchor_row + 2
+    view.setCurrentIndex(model.index(focus_row, 0))
+    focus_card = model.card_at(focus_row)
+    assert focus_card is not None
+    saved_id = str(focus_card.id)
+    dropped_row = anchor_row - 3  # well above the read position
+    assert dropped_row > 0
+
+    # a divergent rebuild: a card well ABOVE the read position disappears - the
+    # shape the structural prepend pass refuses (nothing above it absorbed it),
+    # so the diff falls back to a full reset
+    cards = model.cards()
+    rebuilt = [*cards[:dropped_row], *cards[dropped_row + 1 :]]
+    model.set_rows(rebuilt, {c.id: 0 for c in rebuilt})
+    assert not view.currentIndex().isValid(), "Qt drops the current index on a reset"
+
+    assert _settle(rig, lambda: view.currentIndex().isValid())
+    card = model.card_at(view.currentIndex().row())
+    assert card is not None and card.id == saved_id, "the reset kept the focused card"
+    row = model.row_of(anchor_id)
+    assert row == anchor_row - 1, "the removed row shifted everything below it once"
+    assert model.row_of(saved_id) == focus_row - 1, "the focus shift was not applied twice"
+    # the read position survived: the anchor card is back at the very spot it
+    # held before the reset (QListView's follow-up Adjust pass may still nudge
+    # the scrollbar a little after our restore - same tolerance as above)
+    assert _settle(
+        rig,
+        lambda: abs(view.visualRect(model.index(row, 0)).top() - anchor_top) <= 12,
+    ), "the anchor card held its place on screen"
+    got = view.indexAt(QPoint(vp.left() + 24, vp.top() + 4)).row()
+    if got < 0:
+        got = view.indexAt(vp.center()).row()
+    assert got == row, "the same card is at the top of the read again"
+
+
+def test_head_gone_accepts_only_absorbed_or_vanished_cards() -> None:
+    """The safety property of the widened structural pass: head rows may be
+    dropped only when the merged card ahead of the surviving run carries their
+    message ids, or when their ids left the rebuilt list entirely. An id that
+    reappears elsewhere means a reshuffle - and that must keep going through the
+    reset path, never silently deleting rows."""
+    from opencode_qt.cards import MessageCard
+
+    gone = [MessageCard(id="msg_x", role="synthetic", message_ids=["msg_x"])]
+    pos = {"msg_x": 3, "msg_p": 0, "msg_q": 1}
+    merged = MessageCard(id="msg_p", role="assistant", message_ids=["msg_p", "msg_x"])
+    assert ChatController._head_gone(merged, gone, pos), "absorbed into the turn card"
+    assert ChatController._head_gone(None, [MessageCard(id="msg_gone", role="user")], pos)
+    assert not ChatController._head_gone(None, gone, pos), "id reappears elsewhere"
+    not_a_turn = MessageCard(id="msg_p", role="user", message_ids=["msg_p", "msg_x"])
+    assert not ChatController._head_gone(not_a_turn, gone, pos), "only turn cards absorb"
