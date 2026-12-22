@@ -111,6 +111,15 @@ class ChatController(QObject):
         self._card_defaults: dict[str, bool] = {}
         #: child sessions feeding SUBAGENT blocks (their events also refresh)
         self._child_sids: set[str] = set()
+        #: card ids whose fold bits a user gesture moved since the last
+        #: rebuild - the per-card skip below must never skip them
+        self._touched: set[str] = set()
+        #: card id -> subagent session ids the card references, recomputed
+        #: only for cards the segment cache re-mapped since the last rebuild
+        self._card_child_sids: dict[str, set[str]] = {}
+        #: ids of cards the last _rebuild got back from the segment cache as
+        #: the very objects that already are the model rows (see _rebuild)
+        self._stable_ids: set[str] = set()
         self._dirty: bool = False
 
         self._timer: QTimer = QTimer(self)
@@ -205,23 +214,68 @@ class ChatController(QObject):
     def _rebuild(self) -> list[MessageCard]:
         assert self._session_id is not None
         cards = self._store.build_cards(self._session_id, include_children=True)
-        self._apply_overrides(cards)
-        self._apply_card_folds(cards)
-        self._child_sids = self._collect_child_sids(cards)
+        # the segment mapper cache (store.build_cards) hands the SAME card
+        # objects back across rebuilds - the model rows and the user's collapse
+        # toggles live on them, so the mapper's own fold bits on a rebuilt
+        # segment may already carry a user toggle. Reset from the pristine
+        # snapshot the store keeps, BEFORE _apply_overrides re-derives
+        # defaults: otherwise a user toggle masquerades as "the mapper changed
+        # its mind" and silently drops the override on the next rebuild.
+        # A card that came back as the SAME object the model already shows and
+        # that no gesture touched since the previous rebuild is already in
+        # exactly the state the machinery below would produce (same objects,
+        # same overrides journal) - skipping it keeps a deep session's flush
+        # cheap: only the boundary/tail segments do per-block work.
+        rows = {c.id: c for c in self.model.cards()}
+        self._stable_ids = {c.id for c in cards if rows.get(c.id) is c} - self._touched
+        stable = self._stable_ids
+        self._apply_overrides(cards, self._store.segment_pristine(self._session_id), stable)
+        self._apply_card_folds(cards, self._store.pristine_cards(self._session_id), stable)
+        self._child_sids = self._collect_child_sids(cards, stable)
         return cards
 
-    @staticmethod
-    def _collect_child_sids(cards: list[MessageCard]) -> set[str]:
-        out: set[str] = set()
+    def _collect_child_sids(
+        self, cards: list[MessageCard], skip: set[str] | frozenset[str] | None = None
+    ) -> set[str]:
+        sk = frozenset() if skip is None else skip
+        memo = self._card_child_sids
         for card in cards:
+            if card.id in sk:
+                continue
+            sids: set[str] = set()
             for _bid, block, _path in iter_blocks(card):
                 if block.kind is BlockKind.SUBAGENT:
-                    out.update(str(s) for s in (block.refs.get("sessions") or []))
+                    sids.update(str(s) for s in (block.refs.get("sessions") or []))
+            memo[card.id] = sids
+        live = {c.id for c in cards}
+        out: set[str] = set()
+        for cid in live:
+            out |= memo.get(cid, set())
+        for cid in [cid for cid in memo if cid not in live]:
+            del memo[cid]
         return out
 
-    def _apply_overrides(self, cards: list[MessageCard]) -> None:
+    def _apply_overrides(
+        self,
+        cards: list[MessageCard],
+        pristine: dict[str, dict[tuple[int, ...], tuple[str, bool]]] | None = None,
+        skip: set[str] | frozenset[str] | None = None,
+    ) -> None:
+        sk = frozenset() if skip is None else skip
         for card in cards:
-            for bid, block, _path in iter_blocks(card):
+            if card.id in sk:
+                continue
+            pmap = pristine.get(card.id) if pristine is not None else None
+            for bid, block, path in iter_blocks(card):
+                # the segment mapper cache hands the SAME block objects back
+                # across rebuilds (user toggles live on them): restore the
+                # mapper's emitted bits first so the preference read below is
+                # the mapper's - a kind guard covers path drift on a rebuilt
+                # segment (the id-keyed override machinery already accepts it)
+                if pmap is not None:
+                    bit = pmap.get(path)
+                    if bit is not None and bit[0] == block.kind.value:
+                        block.collapsed = bit[1]
                 # the block arriving here carries the mapper's fresh
                 # preference (e.g. an unfolded streaming block that is now
                 # finished and huge must fold - pinning the very first
@@ -235,15 +289,25 @@ class ChatController(QObject):
                     _ = self._overrides.pop(bid, None)
                 block.collapsed = self._overrides.get(bid, mapper_pref)
 
-    def _apply_card_folds(self, cards: list[MessageCard]) -> None:
+    def _apply_card_folds(
+        self,
+        cards: list[MessageCard],
+        pristine: dict[str, bool] | None = None,
+        skip: set[str] | frozenset[str] | None = None,
+    ) -> None:
         """Card-level fold (C20): same pristine-default dance as blocks -
         the mapper re-asserts its preference when it changes its mind (a
         finished giant turn), a user toggle wins while that preference holds.
         Card ids are stable, so no path-id drift by construction."""
+        sk = frozenset() if skip is None else skip
         for card in cards:
+            if card.id in sk:
+                continue
             if card.role != "assistant":
                 card.collapsed = False  # fold affordance is a turn-card thing
                 continue
+            if pristine is not None and card.id in pristine:
+                card.collapsed = pristine[card.id]  # cache keeps the mapper bit
             mapper_pref = card.collapsed
             known = self._card_defaults.get(card.id)
             if known is None or known != mapper_pref:
@@ -268,12 +332,26 @@ class ChatController(QObject):
             return
         self._dirty = False
         cards = self._rebuild()
-        revisions = {card.id: card_revision(card) for card in cards}
+        # a stable card's revision inputs (content, fold bits, meta) are the
+        # very objects the model already shows unchanged - the previous
+        # revision still describes them, so the (deep-session costly)
+        # re-hash is skipped and the view stays untouched on those rows
+        revisions = {
+            card.id: (
+                self.model.revision_of(card.id)
+                if card.id in self._stable_ids
+                else card_revision(card)
+            )
+            for card in cards
+        }
         self.diffStarted.emit()
         try:
             self._apply_diff(cards, revisions)
         finally:
             self.diffFinished.emit()
+        # the gesture bits above have now been re-applied to the cards the
+        # machinery skipped past: from here they are the "last applied" state
+        self._touched.clear()
 
     def _apply_diff(self, cards: list[MessageCard], revisions: dict[str, int]) -> None:
         model = self.model
@@ -406,6 +484,12 @@ class ChatController(QObject):
         return all(card.id in carried for card in gone)
 
     # -- delegate callbacks -----------------------------------------------------
+    def _touch(self, card_id: str) -> None:
+        """The fold bits of this card just moved under a user gesture: the
+        next rebuild must NOT skip it (segment cache object identity alone
+        would otherwise claim it is untouched)."""
+        self._touched.add(card_id)
+
     def toggle_collapse(self, block_id: str) -> None:
         if "#" not in block_id:
             # the collapsed-card summary line addresses the CARD (C20): its
@@ -416,6 +500,7 @@ class ChatController(QObject):
         if block is None or not block.clickable:
             return
         self._overrides[block_id] = not block.collapsed
+        self._touch(block_id.split("#", 1)[0])
         self.schedule(immediate=True)
 
     # -- card-level fold (C20) ----------------------------------------------------
@@ -431,6 +516,7 @@ class ChatController(QObject):
         if card is None or not self.card_foldable(card):
             return
         self._card_overrides[card_id] = not card.collapsed
+        self._touch(card_id)
         self.schedule(immediate=True)
 
     def set_card_collapsed(self, card_id: str, collapsed: bool) -> None:
@@ -438,16 +524,19 @@ class ChatController(QObject):
         if card is None or not self.card_foldable(card):
             return
         self._card_overrides[card_id] = collapsed
+        self._touch(card_id)
         self.schedule(immediate=True)
 
     def set_all_cards_collapsed(self, collapsed: bool) -> None:
         for card in self.model.cards():
             if self.card_foldable(card):
                 self._card_overrides[card.id] = collapsed
+                self._touch(card.id)
         self.schedule(immediate=True)
 
     def set_collapsed(self, block_id: str, collapsed: bool) -> None:
         self._overrides[block_id] = collapsed
+        self._touch(block_id.split("#", 1)[0])
         self.schedule(immediate=True)
 
     # -- batch collapse operations (context menu, C19) ---------------------------
@@ -466,6 +555,7 @@ class ChatController(QObject):
         for bid, block, _path in iter_blocks(card):
             if (bid == block_id or bid.startswith(f"{block_id}/")) and self._foldable(block):
                 self._overrides[bid] = collapsed
+        self._touch(card.id)
         self.schedule(immediate=True)
 
     def set_collapsed_card(self, card_id: str, collapsed: bool) -> None:
@@ -475,6 +565,7 @@ class ChatController(QObject):
             for bid, block, _path in iter_blocks(card):
                 if self._foldable(block):
                     self._overrides[bid] = collapsed
+            self._touch(card.id)
         self.schedule(immediate=True)
 
     def set_collapsed_all(self, collapsed: bool) -> None:
@@ -482,6 +573,7 @@ class ChatController(QObject):
             for bid, block, _path in iter_blocks(card):
                 if self._foldable(block):
                     self._overrides[bid] = collapsed
+            self._touch(card.id)
         self.schedule(immediate=True)
 
     def foldable_flags(

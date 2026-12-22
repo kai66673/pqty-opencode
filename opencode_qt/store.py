@@ -164,8 +164,8 @@ def _child_created_ms(child: dict[str, Any]) -> int:
     return int(created) if isinstance(created, (int, float)) else 0
 
 
-def _messages_fingerprint(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
-    """Cheap content fingerprint of plain messages (cache key for built cards)."""
+def _record_fingerprint(m: dict[str, Any]) -> tuple[Any, ...]:
+    """Cheap content fingerprint of ONE plain message (segment cache key part)."""
 
     def seg_sig(seg: dict[str, Any]) -> tuple[Any, ...]:
         return (
@@ -177,10 +177,17 @@ def _messages_fingerprint(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
             bool(seg.get("error")),
         )
 
-    return tuple(
-        (m.get("id"), len(m.get("content") or []), tuple(map(seg_sig, m.get("content") or [])))
-        for m in messages
+    return (
+        m.get("id"),
+        len(m.get("text") or ""),  # user/system records carry top-level text
+        len(m.get("content") or []),
+        tuple(map(seg_sig, m.get("content") or [])),
     )
+
+
+def _messages_fingerprint(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
+    """Cheap content fingerprint of plain messages (cache key for built cards)."""
+    return tuple(_record_fingerprint(m) for m in messages)
 
 
 class OpenCodeSessionStore(QObject):
@@ -235,6 +242,32 @@ class OpenCodeSessionStore(QObject):
         self._child_raw_cache: dict[str, list[dict[str, Any]]] = {}
         #: parent session id -> child session list (invalidated on session.* events)
         self._child_list_cache: dict[str, list[dict[str, Any]]] = {}
+        #: child session id -> its message fingerprint, keyed by the PARENT tool
+        #: call it is bound to (feeds the parent segment cache keys below)
+        self._child_tool_fp: dict[str, Any] = {}
+        #: parent session id -> segment key -> (fingerprint, turn_live,
+        #: child fps, built cards). Lazy pagination (item 10) prepends records
+        #: forever; re-mapping the WHOLE loaded history per flush froze the GUI
+        #: for seconds (live report "still stalls", QMN session at 9k records:
+        #: build_cards alone was ~0.6s and growing). Cards can never cross a
+        #: record that closes the mapper's open turn (user/system/idle/... -
+        #: only assistant and interlude records keep it open), so the history
+        #: splits into segments that rebuild independently: an older page
+        #: re-maps only its boundary segment, and a streaming flush only the
+        #: tail one. Reused card objects keep their model revisions (no repaint
+        #: churn) and their collapse state (controller overrides re-apply).
+        self._segment_cards: dict[str, dict[Any, Any]] = {}
+        #: message id -> its content fingerprint from the LAST build (the
+        #: segment cache hashes records through this memo: a streaming flush
+        #: re-hashes only the touched record - _process drops the id's entry
+        #: on every message event, _apply_history replaces the map wholesale)
+        self._rec_fp: dict[str, Any] = {}
+        #: message id -> its as_plain() dict from the LAST plain_messages call
+        #: (the segment cache makes build_cards run per page/flush: re-copying
+        #: 10k+ records every time dominated the apply once mapping itself was
+        #: cached). Same invalidation contract as _rec_fp - every mutation of
+        #: a record drops both entries, so the cached dict is never stale.
+        self._rec_plain: dict[str, dict[str, Any]] = {}
 
         self._permissions: dict[str, dict[str, dict[str, Any]]] = {}
         self._forms: dict[str, dict[str, dict[str, Any]]] = {}
@@ -555,11 +588,23 @@ class OpenCodeSessionStore(QObject):
         return None
 
     def plain_messages(self, session_id: str) -> list[dict[str, Any]]:
-        """Normalized messages for the card mapper (Этап 2)."""
+        """Normalized messages for the card mapper (Этап 2).
+
+        The per-record dict is memoized (``_rec_plain``): the mapper and the
+        segment cache READ these dicts and never mutate them, while records
+        themselves change only through event handlers that drop the entry.
+        """
         records = self._messages.get(session_id, {})
-        return [
-            records[mid].as_plain() for mid in self._order.get(session_id, []) if mid in records
-        ]
+        out: list[dict[str, Any]] = []
+        for mid in self._order.get(session_id, []):
+            if mid not in records:
+                continue
+            hit = self._rec_plain.get(mid)
+            if hit is None:
+                hit = records[mid].as_plain()
+                self._rec_plain[mid] = hit
+            out.append(hit)
+        return out
 
     def build_cards(
         self,
@@ -574,15 +619,133 @@ class OpenCodeSessionStore(QObject):
         permission / waiting for a form answer) the tail turn is still in
         flight - the mapper keeps it out of the C20 auto-fold (live-turn
         flicker, user report).
+
+        Segment-cached (see ``_segment_cards``): the history is split at every
+        record type that CLOSES the mapper's open turn, each segment is mapped
+        standalone (exactly what the whole-list pass does at those points), and
+        only segments whose fingerprint (or bound child cards, or live-turn
+        status) moved are rebuilt.
         """
-        from .cards import build_cards  # late import avoids a cycle
+        from .cards import INTERLUDE_TYPES, build_cards  # late import avoids a cycle
+        from .chat_model import iter_blocks  # late import avoids a cycle
 
         children = self._collect_child_cards(session_id, child_match) if include_children else None
-        return build_cards(
-            self.plain_messages(session_id),
-            children_by_tool=children,
-            turn_live=self.agent_state(session_id) is not AgentState.IDLE,
-        )
+        turn_live = self.agent_state(session_id) is not AgentState.IDLE
+        history = self.plain_messages(session_id)
+
+        # a segment starts at a closing record (it leads) and runs through the
+        # open-turn records behind it: assistant + interludes keep a run open,
+        # everything else (user/system/idle/agent-switched/unknown) closes it
+        segments: list[list[dict[str, Any]]] = []
+        for rec in history:
+            mtype = rec.get("type", "user")
+            if not segments or (mtype != "assistant" and mtype not in INTERLUDE_TYPES):
+                segments.append([rec])
+            else:
+                segments[-1].append(rec)
+
+        # the mapper's live region is "cards after the LAST user card". A
+        # segment starts at its closing record (the user leads its own
+        # segment), so that region spans the user's segment and every segment
+        # behind it (an idle record + a fresh run form later segments that are
+        # still after the last user card). No user at all: the whole history
+        # is live, exactly as the whole-list mapper's cut of -1.
+        tail = 0
+        for i in range(len(segments) - 1, -1, -1):
+            if any(rec.get("type", "user") == "user" for rec in segments[i]):
+                tail = i
+                break
+
+        known_tools = set(children) if children else set()
+
+        def child_fps(seg: list[dict[str, Any]]) -> tuple[Any, ...]:
+            if not children:
+                return ()
+            out: list[Any] = []
+            for rec in seg:
+                for part in rec.get("content") or ():
+                    if part.get("tool_id") in known_tools:
+                        out.append(self._child_tool_fp.get(str(part.get("tool_id"))))
+            return tuple(sorted(map(repr, out)))
+
+        old_cache = self._segment_cards.get(session_id, {})
+
+        def rec_fp(rec: dict[str, Any]) -> Any:
+            mid = str(rec.get("id") or "")
+            if not mid:
+                return _record_fingerprint(rec)
+            hit = self._rec_fp.get(mid)
+            if hit is None:
+                hit = _record_fingerprint(rec)
+                self._rec_fp[mid] = hit
+            return hit
+
+        # cache entry: (segment record fps, live bit, child-card fps, the
+        # mapped cards, per-card pristine block fold bits, pristine card bits)
+        fresh: dict[
+            tuple[Any, ...],
+            tuple[
+                Any,
+                bool,
+                tuple[Any, ...],
+                list[MessageCard],
+                dict[str, dict[tuple[int, ...], tuple[str, bool]]],
+                dict[str, bool],
+            ],
+        ] = {}
+        cards: list[MessageCard] = []
+        for i, seg in enumerate(segments):
+            live = turn_live and i >= tail
+            fp = tuple(rec_fp(rec) for rec in seg)
+            cfp = child_fps(seg)
+            key = (seg[0].get("id"),)
+            hit = fresh.get(key) or old_cache.get(key)
+            if hit is not None and hit[0] == fp and hit[1] == live and hit[2] == cfp:
+                built, pristine, card_bits = hit[3], hit[4], hit[5]
+            else:
+                # turn_live is applied PER segment here - the mapper's global
+                # "after the last user" cut lands inside this very segment by
+                # the tail choice above, so the results are identical
+                built = build_cards(seg, children_by_tool=children, turn_live=live)
+                # snapshot the mapper's mutable bits while they are pristine:
+                # the controller toggles collapse ON these very objects (the
+                # model rows are the same ones), so a later rebuild of this
+                # segment must reset them before the controller re-derives
+                # fold defaults - a user toggle must never be mistaken for
+                # "the mapper changed its mind". Per-CARD maps: block paths
+                # repeat across the cards of one segment.
+                pristine = {
+                    card.id: {
+                        path: (block.kind.value, block.collapsed)
+                        for _bid, block, path in iter_blocks(card)
+                    }
+                    for card in built
+                }
+                card_bits = {card.id: card.collapsed for card in built}
+            fresh[key] = (fp, live, cfp, built, pristine, card_bits)
+            cards.extend(built)
+        self._segment_cards[session_id] = fresh
+        return cards
+
+    def segment_pristine(
+        self, session_id: str
+    ) -> dict[str, dict[tuple[int, ...], tuple[str, bool]]]:
+        """``card id -> {block path: (kind, mapper collapse bit)}`` for every
+        block of the last ``build_cards`` result - the mapper's fold
+        preferences as THEY WERE emitted, immune to the controller's in-place
+        user toggles on the shared card objects (see ``build_cards``)."""
+        out: dict[str, dict[tuple[int, ...], tuple[str, bool]]] = {}
+        for entry in self._segment_cards.get(session_id, {}).values():
+            out.update(entry[4])
+        return out
+
+    def pristine_cards(self, session_id: str) -> dict[str, bool]:
+        """``card id -> mapper collapse bit`` as emitted by the mapper (the
+        card-level twin of ``segment_pristine``)."""
+        out: dict[str, bool] = {}
+        for entry in self._segment_cards.get(session_id, {}).values():
+            out.update(entry[5])
+        return out
 
     # ------------------------------------------------------------ actions
     def send_prompt(self, session_id: str, text: str, **kwargs: Any) -> dict[str, Any]:
@@ -612,11 +775,15 @@ class OpenCodeSessionStore(QObject):
         All in-memory state for the now-dead session is dropped, so a reused
         id (server ids are never reused, but hosts may re-load) starts clean."""
         self._client.delete_session(session_id)
+        for mid in self._messages.get(session_id, {}):
+            _ = self._rec_fp.pop(mid, None)
+            _ = self._rec_plain.pop(mid, None)
         _ = self._messages.pop(session_id, None)
         _ = self._order.pop(session_id, None)
         _ = self._older.pop(session_id, None)
         self._older_busy.discard(session_id)
         _ = self._child_list_cache.pop(session_id, None)
+        _ = self._segment_cards.pop(session_id, None)
         self._running.discard(session_id)
         _ = self._permissions.pop(session_id, None)
         _ = self._forms.pop(session_id, None)
@@ -715,6 +882,13 @@ class OpenCodeSessionStore(QObject):
             return
         data = event.get("data") or {}
         sid = self._event_session_id(event)
+        # the record's content is about to move: drop its fingerprint memo so
+        # the segment cache sees the new state (all content-carrying events
+        # name their message via assistantMessageID/messageID)
+        mid = data.get("assistantMessageID") or data.get("messageID")
+        if mid:
+            _ = self._rec_fp.pop(str(mid), None)
+            _ = self._rec_plain.pop(str(mid), None)
         try:
             handler(sid, data, event)
         except Exception as exc:
@@ -800,6 +974,10 @@ class OpenCodeSessionStore(QObject):
             order.append(raw.get("id", ""))
         self._messages[sid] = bucket
         self._order[sid] = order
+        # authoritative snapshot: the memo may predate a missed event window
+        for mid in order:
+            _ = self._rec_fp.pop(mid, None)
+            _ = self._rec_plain.pop(mid, None)
 
     def _prepend_history(self, sid: str, page: list[dict[str, Any]]) -> int:
         """Merge an OLDER page (server order: newest first) under the head of
@@ -985,6 +1163,11 @@ class OpenCodeSessionStore(QObject):
         for rec in self._messages.get(sid, {}).values():
             if rec.streaming and rec.type == "assistant":
                 rec.streaming = False  # stream is over; finished messages were reconciled
+                # the sweep names no message id - and the mapper reads the
+                # streaming bit (fold decisions, meta), so both memos of every
+                # swept record must go
+                _ = self._rec_fp.pop(rec.id, None)
+                _ = self._rec_plain.pop(rec.id, None)
         self._update_agent_state(sid)
         self.sessionListChanged.emit()
 
@@ -1026,6 +1209,8 @@ class OpenCodeSessionStore(QObject):
         self._child_list_cache.clear()
         self._child_raw_cache.clear()
         self._child_card_cache.clear()
+        self._child_tool_fp.clear()
+        self._segment_cards.clear()
 
     def _on_usage_updated(self, sid: str, data: dict[str, Any], _e: dict[str, Any]) -> None:
         # CAREFUL: ``session.usage.updated`` carries *session-cumulative*
@@ -1138,4 +1323,5 @@ class OpenCodeSessionStore(QObject):
             if tool_id is not None:
                 used.add(tool_id)
                 result[tool_id] = cards
+                self._child_tool_fp[tool_id] = fp
         return result

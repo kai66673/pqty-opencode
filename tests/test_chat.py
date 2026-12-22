@@ -2949,3 +2949,72 @@ def test_head_gone_accepts_only_absorbed_or_vanished_cards() -> None:
     assert not ChatController._head_gone(None, gone, pos), "id reappears elsewhere"
     not_a_turn = MessageCard(id="msg_p", role="user", message_ids=["msg_p", "msg_x"])
     assert not ChatController._head_gone(not_a_turn, gone, pos), "only turn cards absorb"
+
+
+def test_older_page_repaints_nothing_but_the_prepended_block(qapp: QApplication) -> None:
+    """Perf (the live «стопится» report): on a page of older records the
+    unchanged stretch of the feed comes back from the segment mapper cache as
+    the SAME card objects, so the controller reuses their revisions - no
+    re-hash of 25k blocks, no dataChanged storm over rows the user is
+    reading; older rows land as a pure insertion."""
+    rig = Rig(qapp, history=long_history(120))
+    rig.store.load_session("ses_1", force=True, window=60)
+    rig.controller.sync_now()
+    model = rig.model
+    before_cards = {c.id: c for c in model.cards()}
+    before_revs = {cid: model.revision_of(cid) for cid in before_cards}
+    rig.changed.clear()
+    rig.inserted.clear()
+
+    assert rig.controller.load_older() == 60
+
+    after = {c.id: c for c in model.cards()}
+    assert len(after) == 120
+    for cid, card in before_cards.items():
+        assert after[cid] is card, "unchanged cards are the same objects"
+        assert model.revision_of(cid) == before_revs[cid], "revisions carried over"
+    assert rig.changed == [], "no repaint signals outside the prepended region"
+    assert rig.inserted, "older rows arrived as an insertion, not a reset"
+
+
+def test_user_fold_survives_older_page_on_a_cached_card(qapp: QApplication) -> None:
+    """The _touched journal behind the stable-card skip: a card the user
+    just folded is recomputed by the full pristine-reset + override machinery
+    on the next rebuild even though the segment cache hands back the same
+    object - a page of older records must never quietly rewrite fold state."""
+    hist: list[dict[str, Any]] = [
+        *long_history(40),
+        {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 900}},
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 901},
+            "content": [
+                {
+                    "type": "tool",
+                    "id": f"t{i}",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": f"ls {i}"},
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                }
+                for i in range(6)
+            ],
+        },
+    ]
+    rig = Rig(qapp, history=hist)
+    rig.store.load_session("ses_1", force=True, window=3)
+    rig.controller.sync_now()
+    assert rig.controller.set_card_collapsed("msg_a1", False) is None
+    card = next(c for c in rig.model.cards() if c.id == "msg_a1")
+    assert not card.collapsed, "the user expanded the folded giant turn"
+
+    assert rig.controller.load_older() == 39  # 42 records, window 3 → the rest
+
+    after = next(c for c in rig.model.cards() if c.id == "msg_a1")
+    assert after is card and not after.collapsed, "the older page kept the user's fold"
+    assert any(c.id == "msg_h0" for c in rig.model.cards()), "the full walk applied"

@@ -662,3 +662,121 @@ def test_prefetched_tail_tuple_threads_the_older_cursor(make_store) -> None:
     legacy = make_store(FakeClient(history=long_history(250)))
     legacy.load_session("ses_1", prefetched=(long_history(250), [], []))
     assert legacy.has_older("ses_1") is False, "3-tuple = full history, no walk pending"
+
+
+def test_older_page_remaps_only_the_boundary_segment(make_store) -> None:
+    """Segment mapper cache (ROADMAP 10 stall fix): an older page must NOT
+    re-map the whole loaded window - segments keyed by their leading record
+    come back as the SAME card objects, and only the boundary region is
+    rebuilt. Object identity here also means stable revisions: no repaint
+    storm over rows the user is reading."""
+    store = make_store(FakeClient(history=long_history(250)))
+    store.load_session("ses_1", window=100)
+    first = store.build_cards("ses_1")
+    assert [c.id for c in first] == [f"msg_h{i}" for i in range(150, 250)]
+
+    assert store.load_older("ses_1") == 150
+
+    second = store.build_cards("ses_1")
+    assert [c.id for c in second] == [f"msg_h{i}" for i in range(250)]
+    by_id = {c.id: c for c in first}
+    survivors = [c for c in second if c.id in by_id]
+    assert len(survivors) == len(first)
+    assert all(c is by_id[c.id] for c in survivors), (
+        "unchanged segments hand back the very same MessageCard objects"
+    )
+
+
+def test_text_delta_remaps_only_the_touched_record(make_store) -> None:
+    """A streaming delta invalidates exactly ONE record's fingerprint: the
+    touched turn is re-mapped, every other card survives as the same object -
+    the per-record memo is what keeps a live session's flush cheap."""
+    hist: list[dict[str, Any]] = [
+        {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 11},
+            "content": [{"type": "text", "text": "one"}],
+        },
+        *long_history(30),
+    ]
+    store = make_store(FakeClient(history=hist))
+    store.load_session("ses_1")
+    first = store.build_cards("ses_1")
+
+    store._on_raw_event(
+        ev(
+            "e1",
+            "session.text.delta",
+            {"sessionID": "ses_1", "assistantMessageID": "msg_a1", "ordinal": 5, "delta": "X"},
+        )
+    )
+    second = store.build_cards("ses_1")
+
+    by_id = {c.id: c for c in first}
+    touched = next(c for c in second if c.id == "msg_a1")
+    assert touched is not by_id["msg_a1"], "the touched segment was re-mapped"
+    assert any(b.text == "X" for b in touched.blocks)
+    # the segment unit is [msg_u1, msg_a1] (the user leads its turn), so the
+    # whole segment re-maps together - but one delta must NOT disturb any
+    # card outside it: every other record's memo entry survived the event
+    outside = [c for c in second if c.id.startswith("msg_h")]
+    assert len(outside) == 30
+    assert all(c is by_id[c.id] for c in outside), (
+        "the delta event dropped exactly one record from the fingerprint memo"
+    )
+
+
+def test_forced_reload_reseeds_the_fingerprint_memo(make_store) -> None:
+    """An authoritative history snapshot can differ from what local events
+    reconstructed (a missed SSE window): ``_apply_history`` drops the memo for
+    every loaded id, so the segment cache never serves cards mapped from stale
+    content."""
+    client = FakeClient(history=long_history(50))
+    store = make_store(client)
+    store.load_session("ses_1")
+    first = store.build_cards("ses_1")
+
+    client.history[0]["text"] = "server-side edit"  # same id, new content
+    store.load_session("ses_1", force=True)
+    second = store.build_cards("ses_1")
+
+    assert second[0] is not first[0]
+    assert second[0].blocks[0].text == "server-side edit"
+
+
+def test_plain_messages_memo_follows_record_mutations(make_store) -> None:
+    """The per-record as_plain memo keeps a deep session's flush cheap - and
+    its invalidation contract holds: a message event drops exactly the moved
+    record's dict, everything else is served as the very same object."""
+    hist: list[dict[str, Any]] = [
+        {"id": "msg_u1", "type": "user", "text": "go", "time": {"created": 10}},
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 11},
+            "content": [{"type": "text", "text": "one"}],
+        },
+    ]
+    store = make_store(FakeClient(history=hist))
+    store.load_session("ses_1")
+    first = store.plain_messages("ses_1")
+    again = store.plain_messages("ses_1")
+    assert again[0] is first[0] and again[1] is first[1], "the memo serves same dicts"
+
+    store._on_raw_event(
+        ev(
+            "e1",
+            "session.text.delta",
+            {"sessionID": "ses_1", "assistantMessageID": "msg_a1", "ordinal": 7, "delta": "Z"},
+        )
+    )
+    moved = store.plain_messages("ses_1")
+    assert moved[0] is first[0], "the untouched record kept its dict"
+    assert moved[1] is not first[1], "the delta dropped exactly that record's dict"
+    assert any("Z" in (seg.get("text") or "") for seg in moved[1]["content"])
