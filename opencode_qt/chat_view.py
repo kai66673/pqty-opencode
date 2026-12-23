@@ -20,7 +20,15 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
-from PySide6.QtCore import QEvent, QModelIndex, QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -490,8 +498,57 @@ class ChatListView(QListView):
         if top_px:
             bar = self.verticalScrollBar()
             bar.setValue(bar.value() - top_px)
+        # the focus card may now sit ENTIRELY off the top: the window head got
+        # absorbed into a merged turn card taller than the screen, and the
+        # anchor (its first surviving card) restored below it. A cursor parked
+        # above the viewport deadlocks the Up walk: QListView has no row above
+        # row 0 to offer, so the press moves neither cursor nor scrollbar, and
+        # the lazy-history gate reads "not at the start" (the top visible row
+        # is far below 0) and never fetches - the single reported spot where
+        # Up froze until Down brought the cursor back and Up resumed the
+        # scroll. Hand the cursor to the restored top card instead: the very
+        # row the reader is looking at, walk continues on the next press.
+        # NoUpdate on purpose: a plain setCurrentIndex would answer with an
+        # EnsureVisible nudge of its own and undo the anchor position above -
+        # and QListView emits that follow-up scroll from currentChanged even
+        # under NoUpdate, so park the bar back on its restored value after.
+        cur = self.currentIndex()
+        vr = self.visualRect(cur) if cur.isValid() else None
+        vp = self.viewport().rect()
+        if vr is not None and (
+            not vr.isValid() or vr.bottom() < vp.top() or vr.top() > vp.bottom()
+        ):
+            bar = self.verticalScrollBar()
+            bar_after_restore = bar.value()
+            _ = self.selectionModel().setCurrentIndex(
+                idx, QItemSelectionModel.SelectionFlag.NoUpdate
+            )
+            if bar.value() != bar_after_restore:
+                bar.setValue(bar_after_restore)
 
     # -- keyboard navigation (ROADMAP B4) --------------------------------------
+    def _nudge_to_current(self) -> None:
+        """Scroll the shortest distance that reveals currentIndex when a key
+        moved it fully outside the viewport. QListView's EnsureVisible stops
+        following the cursor past rows taller than the viewport: the cursor
+        then sits invisibly above (or below) the read position and the view
+        appears frozen."""
+        idx = self.currentIndex()
+        if not idx.isValid():
+            return
+        vr = self.visualRect(idx)
+        if not vr.isValid():
+            return
+        vp = self.viewport().rect()
+        if vr.bottom() >= vp.top() and vr.top() <= vp.bottom():
+            return  # still on screen: QListView handled it
+        bar = self.verticalScrollBar()
+        # above the viewport: reveal its bottom edge; below: reveal its top edge
+        above = vr.bottom() < vp.top()
+        delta = vr.bottom() - vp.top() + 1 if above else vr.top() - vp.bottom() - 1
+        if delta:
+            bar.setValue(max(0, min(bar.maximum(), bar.value() + delta)))
+
     def _anchor_row(self) -> int:
         """Card keyboard nav acts on the topmost card intersecting the
         viewport (repeated Home/End then walks the card boundaries); the
@@ -528,6 +585,13 @@ class ChatListView(QListView):
         key = event.key()
         if model.rowCount() == 0 or key not in (Qt.Key.Key_Home, Qt.Key.Key_End):
             super().keyPressEvent(event)
+            # QListView's own scroll-to-current gives up when the cursor lands
+            # fully outside the viewport on a navigation move across rows much
+            # taller than the screen (giant unfolded turns): the press then
+            # feels dropped - the view never follows the cursor again. Do the
+            # minimal scroll the navigation key asked for.
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+                self._nudge_to_current()
             # a key press that QListView cannot answer moves nothing at all
             # (current already at row 0: no cursor move, no bar change, no
             # valueChanged) - to the user such presses feel dropped. Re-run

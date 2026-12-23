@@ -2435,10 +2435,9 @@ def test_older_page_keeps_the_read_position_anchored(qapp: QApplication) -> None
         # the load_older call below - so a same-turn read with the view's own
         # helper (same probe fallbacks, same doItemsLayout refresh) equals the
         # view's capture BY CONSTRUCTION; a raw indexAt probe right after a
-        # programmatic setValue misses rows (stale coordinate table), and the
-        # probe legitimately lands in inter-card spacing sometimes - the view
-        # then anchors on its center fallback and this snapshot must follow
-        # the same choice rather than assert on the raw probe
+        # programmatic setValue misses rows (stale coordinate table), and
+        # spinning the event loop here would capture a differently healed
+        # geometry than the view will read one turn later
         ids, top_px = rig.view._visible_read()
         assert ids
         captured.append((ids[0], top_px))
@@ -2560,6 +2559,101 @@ def test_up_key_at_giant_head_card_bottom_still_fetches(qapp: QApplication) -> N
     bar.setValue(0)
     assert _settle(rig, lambda: model.rowCount() == 450)
     assert view.can_load_older() is False
+
+
+def _giant_boundary_history() -> list[dict[str, object]]:
+    """A turn whose unfolded card is taller than the viewport, opening exactly
+    at an older-page boundary: the page ends with the giant record, the window
+    starts on the boundary interlude + turn stub behind it (the QMN merge
+    shape). 65 records; window=63 opens the window on msg_syn."""
+    body = "giant line " + ("abcdefghij " * 12)
+    parts = [{"type": "text", "text": "\n".join(body for _ in range(15))} for _ in range(5)]
+    out: list[dict[str, object]] = [
+        # older page (arrives with load_older): the turn starts with the giant
+        {"id": "msg_u0", "type": "user", "text": "kick", "time": {"created": 10}},
+        {
+            "id": "msg_big",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 11},
+            "content": parts,
+        },
+        # window head: the interlude card and the turn stub behind it
+        {
+            "id": "msg_syn",
+            "type": "synthetic",
+            "text": "injected context",
+            "time": {"created": 12},
+        },
+        {
+            "id": "msg_b1",
+            "type": "assistant",
+            "agent": "build",
+            "finish": "stop",
+            "time": {"created": 13},
+            "content": [{"type": "text", "text": "tail"}],
+        },
+        # tail: enough small cards that the window overflows the viewport
+        {"id": "msg_u1", "type": "user", "text": "one", "time": {"created": 20}},
+    ]
+    for i in range(60):
+        out.append(
+            {"id": f"msg_q{i}", "type": "user", "text": f"post {i}", "time": {"created": 30 + i}}
+        )
+    return out
+
+
+def test_up_walk_through_a_re_keyed_giant_turn_hands_the_cursor_to_the_view(
+    qapp: QApplication,
+) -> None:
+    """The reported single frozen spot, in miniature (the live session runs the
+    same shape inside 200-card windows): the Up walk carries the cursor onto
+    the window head card while the read position stays lower; an older page
+    merges that head card (an interlude + a turn stub) into the page's giant
+    unfolded turn card - a row TALLER than the viewport sitting entirely
+    above the read position. QListView answers no further Up (nothing above
+    row 0 to offer) and the prefetch gate reads the far-below anchor row, so
+    the walk froze until Down dragged the cursor back. The anchor restore must
+    hand the cursor to the restored top card, and the next Up must move it."""
+    rig = Rig(qapp, history=_giant_boundary_history())  # type: ignore[arg-type]
+    rig.store.load_session("ses_1", force=True, window=63)
+    model, view = rig.model, rig.view
+    bar = view.verticalScrollBar()
+    assert [c.id for c in model.cards()][:3] == ["msg_syn", "msg_b1", "msg_u1"]
+    assert bar.maximum() > 0, "the window must overflow the viewport"
+
+    # walk steady state: cursor on the head card, read position lower down
+    view.setCurrentIndex(model.index(0))
+    bar.setValue(bar.maximum() // 2)
+    view.doItemsLayout()
+    assert view.visualRect(model.index(0)).bottom() < 0, "head card entirely above"
+
+    assert rig.controller.load_older() == 2  # [msg_u0, msg_big]
+    merged = model.card_at(1)
+    assert merged is not None
+    assert merged.message_ids == ["msg_big", "msg_syn", "msg_b1"], "both heads absorbed"
+
+    # the frozen state was: currentIndex on the merged giant, invisible. The
+    # hand-off parks it on the restored top card instead - wait for the
+    # deferred restore slot AND the geometry heal to settle (freshly measured
+    # rows above still move the visualRect slots for a beat), then assert.
+    def cursor_on_screen() -> bool:
+        cur = view.currentIndex()
+        if not cur.isValid() or view._anchor_ids:
+            return False
+        vr = view.visualRect(cur)
+        vp = view.viewport().rect()
+        return vr.isValid() and vr.bottom() >= vp.top() and vr.top() <= vp.bottom()
+
+    assert _settle(rig, cursor_on_screen), "the cursor was handed onto the read position"
+    cur = view.currentIndex()
+    assert cur.row() > 1, "the cursor was handed off the merged head card"
+
+    # and the walk continues on the very next press
+    row = cur.row()
+    _key(rig, Qt.Key.Key_Up)
+    assert view.currentIndex().row() != row, "the next Up moves the walk"
 
 
 def test_mid_window_key_navigation_never_prefetches(qapp: QApplication) -> None:
