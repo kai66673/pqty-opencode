@@ -805,11 +805,14 @@ class ChatListView(QListView):
                 lambda: ctl.set_card_collapsed(card.id, True),
             )
         collapsed, expanded = ctl.foldable_flags(card_id=card.id)
+        # a folded card rescues the enablement: with everything already open
+        # INSIDE but the card itself folded, the action would sit disabled
+        # while the reader still sees only header + summary
         self._fold_action(
             menu,
             "Expand all in card",
-            collapsed,
-            lambda: ctl.set_collapsed_card(card.id, False),
+            collapsed or card.collapsed,
+            lambda: ctl.expand_card_contents(card.id),
         )
         self._fold_action(
             menu,

@@ -568,6 +568,24 @@ class ChatController(QObject):
             self._touch(card.id)
         self.schedule(immediate=True)
 
+    def expand_card_contents(self, card_id: str) -> None:
+        """ "Expand all in card": all foldable blocks open, AND a folded card
+        opens with them (C20). While the card fold keeps the turn at header +
+        summary line, block expansion is invisible - the action reads as
+        dead. The layers stay separate everywhere else (collapse-all never
+        touches the card fold, "Collapse card"/"Expand card" act alone)."""
+        for card in self.model.cards():
+            if card.id != card_id:
+                continue
+            for bid, block, _path in iter_blocks(card):
+                if self._foldable(block):
+                    self._overrides[bid] = False
+            self._touch(card.id)
+            if card.collapsed and self.card_foldable(card):
+                self._card_overrides[card.id] = False
+                self._touch(card.id)
+        self.schedule(immediate=True)
+
     def set_collapsed_all(self, collapsed: bool) -> None:
         for card in self.model.cards():
             for bid, block, _path in iter_blocks(card):

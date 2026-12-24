@@ -2000,6 +2000,48 @@ def test_card_fold_user_state_survives_mapper_rebuilds(qapp: QApplication) -> No
     assert rig2.model.cards()[1].collapsed is True
 
 
+def test_expand_all_in_card_opens_a_folded_card_too(qapp: QApplication) -> None:
+    """ "Expand all in card" on a FOLDED card (C20) used to expand blocks the
+    reader cannot see - the card stays at header + summary and the action
+    reads as dead. It now takes the card fold open with it, and stays enabled
+    even when nothing inside is folded but the card itself is. The layers
+    remain separate in the other direction: "Collapse all in card" never
+    folds the card itself."""
+    rig = Rig(qapp, history=GIANT_HISTORY)
+    assert rig.model.cards()[1].id == "msg_a1" and rig.model.cards()[1].collapsed
+
+    def card_menu() -> QMenu:
+        opt = rig.option_for(1)
+        pos = opt.rect.topLeft() + QPoint(2, 2)  # card chrome / summary line
+        menu = rig.view._menu_at(pos)
+        assert menu is not None
+        return menu
+
+    # folded card, folded blocks inside: one action opens the card AND all in it
+    assert _menu_map(card_menu())["Expand all in card"] is True
+    _menu_action(card_menu(), "Expand all in card").trigger()
+    rig.controller.sync_now()
+    assert rig.model.cards()[1].collapsed is False, "the card fold opened with the blocks"
+    assert len(_row_layout(rig, 1).entries) > 1, "and everything inside is laid out"
+
+    # refold the card alone: nothing folded remains inside, yet the action is
+    # still offered (it would otherwise sit disabled while the reader sees
+    # just the summary line) and opens the card on its own
+    rig.controller.set_card_collapsed("msg_a1", True)
+    rig.controller.sync_now()
+    assert rig.model.cards()[1].collapsed is True
+    assert _menu_map(card_menu())["Expand all in card"] is True, "card fold rescues the enablement"
+    _menu_action(card_menu(), "Expand all in card").trigger()
+    rig.controller.sync_now()
+    assert rig.model.cards()[1].collapsed is False, "the card opened on its own"
+
+    # the other direction stays untouched: collapsing every block in an OPEN
+    # card must not fold the card itself
+    rig.controller.set_collapsed_card("msg_a1", True)
+    rig.controller.sync_now()
+    assert rig.model.cards()[1].collapsed is False, "collapse-all leaves the card open"
+
+
 def test_card_fold_keeps_inner_block_fold_state(qapp: QApplication) -> None:
     """Card fold and block fold are orthogonal layers: folding the turn hides
     the entries but not their state; unfolding restores every inner toggle."""
