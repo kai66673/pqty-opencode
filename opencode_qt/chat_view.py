@@ -29,7 +29,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QKeyEvent, QResizeEvent
+from PySide6.QtGui import QKeyEvent, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -87,7 +87,10 @@ class ChatListView(QListView):
         # rows are NOT selectable on purpose (user report): selecting a row on
         # click made QListView scroll the current (often taller than viewport)
         # row to the top - every click jumped the view; and nothing downstream
-        # consumed the selection anyway - cards act purely via the delegate
+        # consumed the selection anyway - cards act purely via the delegate.
+        # Click-selection exists now but stays off the Qt selection machinery:
+        # it moves currentIndex directly with the bar parked (see
+        # _select_card_at), so the same jump cannot come back
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setUniformItemSizes(False)
@@ -638,12 +641,46 @@ class ChatListView(QListView):
         self._update_badge()
 
     # -- press routing ------------------------------------------------------------
+    def _select_card_at(self, index: QModelIndex) -> None:
+        """Select-on-click: move the current-card frame (B4 paint) onto the
+        pressed card, keyboard navigation picks up the same anchor. QListView
+        answers ANY current-index change with an EnsureVisible scroll - for a
+        row taller than the viewport that re-anchors the whole card to the
+        top, the historical "every click jumps the view" report that made
+        presses dead stops at the delegate. So the move happens HERE, off the
+        view's own press path: NoUpdate on the selection model, and the
+        follow-up scroll currentChanged emits anyway is undone by parking the
+        bar back on its exact value within the same call - not one pixel of
+        movement happens, visible or otherwise. The repaint is manual:
+        NoUpdate means the selection machinery repaints nothing."""
+        if not index.isValid():
+            return
+        old = self.currentIndex()
+        if old.row() == index.row():
+            return
+        bar = self.verticalScrollBar()
+        was = bar.value()
+        _ = self.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+        if bar.value() != was:
+            bar.setValue(was)
+        vp = self.viewport()
+        if old.isValid():
+            vp.update(self.visualRect(old))
+        vp.update(self.visualRect(index))
+
     def eventFilter(self, obj: Any, event: QEvent) -> bool:
         # presses inside cards are consumed by the delegate before the view
-        # sees them (no current-index/scroll side effects), so the sticky
-        # scroll must be unpinned here, on the raw viewport press
+        # sees them (no current-index/scroll side effects), so both the
+        # sticky-scroll unpinning and the select-on-click live here, on the
+        # raw viewport press - BEFORE the delegate runs its collapse/copy hit
+        # actions, on either mouse button
         if obj is self.viewport() and event.type() == QEvent.Type.MouseButtonPress:
             self._set_pinned(False)
+            if isinstance(event, QMouseEvent) and event.button() in (
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.RightButton,
+            ):
+                self._select_card_at(self.indexAt(event.position().toPoint()))
         return super().eventFilter(obj, event)
 
     # -- context menu (C19) --------------------------------------------------------

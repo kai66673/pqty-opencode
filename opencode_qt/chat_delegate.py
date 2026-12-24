@@ -1343,7 +1343,10 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             # QListView's own press handler would move the current index and
             # re-anchor rows taller than the viewport (the same jump the left
             # press is consumed for); the menu itself arrives later as a
-            # ContextMenu event, which this consumption does not affect.
+            # ContextMenu event, which this consumption does not affect. The
+            # selection frame moves on this press too - ChatListView's
+            # viewport filter relocates currentIndex with the bar parked,
+            # scroll-free, before the delegate ever runs.
             if event.button() == Qt.MouseButton.RightButton:
                 return True
             # run the hit action (copy / link / path chip / header toggle)...
@@ -1351,8 +1354,9 @@ class RecursiveCardDelegate(QStyledItemDelegate):
             # ...and ALWAYS consume the press. QListView must never see it:
             # its press handler moves the current index and re-anchors rows
             # taller than the viewport to their top edge - the user reported
-            # every click "scrolling to the start of the item". Sticky-scroll
-            # unpinning now lives in ChatListView's viewport event filter.
+            # every click "scrolling to the start of the item". Select-on-click
+            # and sticky-scroll unpinning live in ChatListView's viewport
+            # event filter, ahead of this handler and without any scrolling.
             return True
         return False
 

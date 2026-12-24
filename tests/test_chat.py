@@ -316,12 +316,13 @@ def test_small_text_blocks_render_headerless(rig: Rig) -> None:
     assert entry.header is None and entry.body_rect is not None
 
 
-def test_real_click_header_toggles_without_selection(rig: Rig) -> None:
+def test_real_click_header_toggles_and_selects_without_scroll(rig: Rig) -> None:
     """Regression (user report): a press on a header used to be consumed by
     the delegate (highlight stuck on the old row), then the row-selection it
-    caused made QListView jump to the top of tall rows. Now rows are not
-    selectable at all: one real mouse press on a header must collapse/expand
-    the block, select nothing, and not move the selection/scroll machinery."""
+    caused made QListView jump to the top of tall rows. Now a real mouse
+    press on a header collapses/expands the block, moves the current-card
+    selection onto the row, and moves NOTHING else - no Qt selection, not a
+    pixel of scroll."""
     tool_id = "msg_a1#2"
     row = rig.row_of_block(tool_id)
     idx = rig.model.index(row)
@@ -329,14 +330,16 @@ def test_real_click_header_toggles_without_selection(rig: Rig) -> None:
     assert entry.header is not None
     pos = rig.view.visualRect(idx).topLeft() + entry.header.center()
 
-    cur_before = rig.view.currentIndex()
+    bar = rig.view.verticalScrollBar()
+    was_bar = bar.value()
     QTest.mouseClick(
         rig.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos
     )
     rig.app.processEvents()
     sel = rig.view.selectionModel()
-    assert sel is None or not sel.isSelected(idx), "rows must not be selectable at all"
-    assert rig.view.currentIndex() == cur_before, "the press must not move the current index"
+    assert sel is None or not sel.isSelected(idx), "rows must not be Qt-selectable"
+    assert rig.view.currentIndex().row() == row, "the press selects the card"
+    assert bar.value() == was_bar, "the press scrolls nothing"
     block = rig.controller.find_block(tool_id)
     assert block is not None and block.collapsed is False  # and toggle it (B7 default folded)
 
@@ -358,10 +361,11 @@ TALL_HISTORY: list[dict[str, Any]] = [
 
 def test_click_in_tall_card_selects_and_jumps_nothing(qapp: QApplication) -> None:
     """Regression (user report): clicking a file link or body inside a card
-    TALLER than the viewport selected the row, and QListView dutifully
-    scrolled the current item to the top of the viewport - every click
-    jumped the view. Rows are NoSelection now: a plain body click inside a
-    tall card must not change the scroll position nor create a selection."""
+    TALLER than the viewport let QListView scroll the current item to the top
+    of the viewport - every click jumped the view. The click now selects the
+    card (current-card frame) via the view's press filter with the bar
+    parked: no Qt selection, and not a pixel of movement, on press nor after
+    the view's follow-up passes."""
     rig = Rig(qapp, history=TALL_HISTORY)
     rig.view.setGeometry(0, 0, 720, 150)  # viewport far shorter than the card
     rig.view.relayout_now()
@@ -384,17 +388,60 @@ def test_click_in_tall_card_selects_and_jumps_nothing(qapp: QApplication) -> Non
     pt = QPoint(body.left() + 10, 80)
 
     before = bar.value()
-    cur_before = rig.view.currentIndex()
     QTest.mouseClick(
         rig.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt
     )
-    qapp.processEvents()
+    assert rig.view.currentIndex().row() == row, "a body click selects the card"
     sel = rig.view.selectionModel()
     # NoSelection keeps a selection model around (current-index bookkeeping),
     # but it must never select anything
-    assert sel is None or not sel.hasSelection(), "rows must not be selectable at all"
-    assert rig.view.currentIndex() == cur_before, "a body click must not move the current index"
-    assert abs(bar.value() - before) <= 2, "a body click must not jump the scroll"
+    assert sel is None or not sel.hasSelection(), "rows must not be Qt-selectable"
+    assert _settle(rig, lambda: False, timeout_ms=150) is False  # pump 150 ms
+    assert bar.value() == before, "a body click must not jump the scroll"
+
+
+def test_click_selects_card_on_either_button_without_scroll(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Select-on-click (user ask): a press on a card moves the current-card
+    frame onto it under BOTH mouse buttons, and the view does not move a
+    single pixel - neither the item-by-item re-anchor QListView applies to
+    rows taller than the viewport nor any pixel drift, on the press itself
+    nor in its follow-up passes. Rows stay non-Qt-selectable; the collapse
+    machinery is untouched (its own tests guard the toggles)."""
+    rig = Rig(qapp, history=long_history(450))
+    model, view = rig.model, rig.view
+    bar = view.verticalScrollBar()
+    assert bar.maximum() > 0, "the window must overflow the viewport"
+    monkeypatch.setattr(view, "_show_menu", lambda _menu, _gp: None)  # modal seam
+    bar.setValue(bar.maximum() // 2)
+    view.doItemsLayout()
+    _settle(rig, lambda: True, timeout_ms=50)
+
+    def click_at(row: int, button: Qt.MouseButton) -> None:
+        vr = view.visualRect(model.index(row, 0))
+        vp = view.viewport().rect()
+        assert vr.top() < vp.bottom() and vr.bottom() > vp.top(), "row must be visible"
+        pos = QPoint(vr.center().x(), max(vr.top(), vp.top()) + 4)
+        QTest.mouseClick(view.viewport(), button, Qt.KeyboardModifier.NoModifier, pos)
+
+    before = bar.value()
+    top = view.indexAt(QPoint(24, 4)).row()
+    assert top >= 0
+
+    click_at(top + 2, Qt.MouseButton.LeftButton)
+    assert view.currentIndex().row() == top + 2, "the left press selects the card"
+    _settle(rig, lambda: False, timeout_ms=100)
+    assert bar.value() == before, "the left press scrolls nothing"
+
+    click_at(top + 5, Qt.MouseButton.RightButton)
+    assert view.currentIndex().row() == top + 5, "the right press selects too"
+    _settle(rig, lambda: False, timeout_ms=100)
+    assert bar.value() == before, "the right press scrolls nothing"
+
+    sel = view.selectionModel()
+    assert sel is None or not sel.hasSelection(), "rows stay non-Qt-selectable"
 
 
 # ---------------------------------------------------------- keyboard navigation (B4)
