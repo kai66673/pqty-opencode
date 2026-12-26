@@ -1409,3 +1409,10 @@ Enablement пункта меню: `has_collapsed_blocks or card.collapsed` — �
 прежние тесты состояния переведены с `state_label.text()` на `toolTip()`;
 `test_context_meter_in_footer` (бывш. «in_header»). 59 widget-тестов,
 9 сидов, ruff/basedpyright — чисто.
+
+Дополнение того же дня (кнопки-квадраты): «+»/«■» (и иконка-пикер «☰» —
+тот же ряд, тот же footprint) получили `setFixedSize(28, 28)` — ритм
+футера больше не зависит от ширины и стиля: глифы не перетекают, строка
+не «дышит» при смене состояния (disabled→enabled не меняет геометрию).
+Тест `test_footer_at_bottom_and_narrow_mode` проверяет квадратность
+(ширина == высота == 28).

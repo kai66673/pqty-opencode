@@ -656,6 +656,9 @@ def test_footer_at_bottom_and_narrow_mode(qapp: QApplication) -> None:
         # the footer is the last row: the picker sits below the input
         assert w.combo.y() > w.input.y(), "session strip moved below the input"
         assert w.combo.minimumWidth() < 200, "no wide floor on the picker"
+        # glyph buttons are fixed squares (user request 2026-12-27)
+        assert w.new_btn.width() == w.new_btn.height() == 28
+        assert w.stop_btn.width() == w.stop_btn.height() == 28
         # wide: combo visible, meter visible, icon picker hidden
         assert w.combo.isVisible() and not w.sess_btn.isVisible()
         assert w.ctx_bar.isVisible()

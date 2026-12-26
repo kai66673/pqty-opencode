@@ -781,6 +781,13 @@ class OpenCodeChatWidget(QWidget):
         self.stop_btn.setToolTip("Прервать ответ агента")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.abort)
+        # square fixed-size glyph buttons (user request 2026-12-27): a stable
+        # footer rhythm at any width - the glyphs never re-flow the row, and
+        # the icon picker (narrow mode) keeps the same footprint
+        _side = 28
+        self.new_btn.setFixedSize(_side, _side)
+        self.stop_btn.setFixedSize(_side, _side)
+        self.sess_btn.setFixedSize(_side, _side)
         self.state_label = QLabel("", self)
         self.state_label.setObjectName("agent-state")
         self._set_state_dot("idle")
