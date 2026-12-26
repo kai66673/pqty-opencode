@@ -60,6 +60,7 @@ from PySide6.QtGui import (
     QPainter,
     QPalette,
     QPen,
+    QTextCursor,
     QTextDocument,
     QTextLine,
 )
@@ -234,6 +235,43 @@ def _token_rects(doc: QTextDocument, pos: int, length: int) -> list[QRectF]:
             break
         line_no += 1
     return out
+
+
+def _doc_pos(doc: QTextDocument, pt: QPointF) -> int:
+    """Character position (document-absolute) of ``pt`` in doc coordinates.
+
+    Walks the blocks whose bounding rect contains the point, then the line
+    within the block layout by y, then binary-searches x against the line's
+    cursor-to-x mapping (block-layout scale, same as ``_token_rects``)."""
+    dl = doc.documentLayout()
+    block = doc.firstBlock()
+    while block.isValid():
+        br = dl.blockBoundingRect(block)
+        if br.contains(pt):
+            layout = block.layout()
+            if layout is None or layout.lineCount() == 0:  # pyright: ignore[reportUnnecessaryComparison] - stubs lie, same as _token_rects
+                return block.position()
+            local_x = pt.x() - br.x()
+            local_y = pt.y() - br.y()
+            line = layout.lineAt(layout.lineCount() - 1)
+            for i in range(layout.lineCount()):
+                ln = layout.lineAt(i)
+                if ln.isValid() and local_y <= ln.y() + ln.height():
+                    line = ln
+                    break
+            base = block.position()
+            start_rel = line.textStart()
+            end_rel = start_rel + line.textLength()
+            lo_i, hi_i = start_rel, end_rel
+            for _ in range(24):  # x is monotone in position within a line
+                mid = (lo_i + hi_i) // 2
+                if _cursor_x(line, mid) < local_x:
+                    lo_i = mid + 1
+                else:
+                    hi_i = mid
+            return base + max(start_rel, min(end_rel, lo_i))
+        block = block.next()
+    return max(0, doc.characterCount() - 1)
 
 
 def _anchor_rects(doc: QTextDocument, pairs: list[tuple[str, str]]) -> list[tuple[QRectF, str]]:
@@ -475,9 +513,25 @@ class _Layout:
     role: str = "assistant"
 
 
+@dataclass
+class _Selection:
+    """Drag-text selection inside one card's body (user request 2026-12-27).
+
+    Positions are document-absolute character offsets inside ``doc``; the doc
+    instance identity is what validates the selection against layout rebuilds
+    (a revision bump / resize re-keys the cache and builds a fresh doc)."""
+
+    card_id: str
+    doc: QTextDocument
+    a: int  # anchor
+    b: int  # focus
+
+
 class RecursiveCardDelegate(QStyledItemDelegate):
     #: a file path under the cursor was clicked: (absolute path, 1-based line or 0)
     fileRequested: Signal = Signal(str, int)
+    #: drag-selection released with a non-empty range: copied char count
+    copied: Signal = Signal(int)
     #: C10b self-heal: paint rebuilt the layout for the current width and the
     #: view's row slot disagrees with it (stale geometry left by a resize that
     #: only re-flowed the visible rows). Payload: row index to touch.
@@ -508,6 +562,10 @@ class RecursiveCardDelegate(QStyledItemDelegate):
         self._mono: QFont | None = None
         self._small: QFont | None = None
         self._hover: tuple[str, str, str] | None = None  # card, block, part
+        # drag-text selection (user request 2026-12-27): lives here so the
+        # view's viewport filter can drive it without going through Qt's
+        # selection machinery (rows are NoSelection by design)
+        self._sel: _Selection | None = None
         self._hover_rect: QRect | None = None
         self._hover_anchor: QRectF | None = None  # body link rect under the cursor
 
@@ -1144,6 +1202,18 @@ class RecursiveCardDelegate(QStyledItemDelegate):
                     painter.fillRect(self._hover_anchor, wash)
                 painter.setClipRect(QRectF(entry.body_rect))
                 painter.translate(float(entry.body_rect.x()), float(entry.body_rect.y()))
+                # drag-selection wash under the text (doc coords, same frame
+                # as drawContents): kept visible after release so the reader
+                # sees exactly what landed on the clipboard
+                if self._sel is not None and entry.doc is self._sel.doc:
+                    sel = self._sel
+                    lo, hi = (sel.a, sel.b) if sel.a <= sel.b else (sel.b, sel.a)
+                    if hi > lo:
+                        wash = self._c(option, "Highlight")
+                        wash.setAlpha(80)
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        for r in self._sel_rects(sel.doc, lo, hi):
+                            painter.fillRect(r, wash)
                 entry.doc.drawContents(painter)
                 painter.restore()
         painter.restore()
@@ -1486,6 +1556,91 @@ class RecursiveCardDelegate(QStyledItemDelegate):
                 if rect.contains(lp):
                     return entry, "link"
         return None
+
+    # -- drag-text selection (driven by ChatListView's viewport filter; rows are
+    # NoSelection so Qt's own machinery is off the table by design) ---------------
+    def _entry_at(
+        self, index: Any, option: QStyleOptionViewItem, pos: QPoint
+    ) -> tuple[_Entry, QPointF] | None:
+        """The body entry under ``pos`` (view coords) + the point in doc coords."""
+        lay = self.layout_for(index, option)
+        if lay is None:
+            return None
+        local = pos - option.rect.topLeft()
+        for entry in lay.entries:
+            if (
+                entry.doc is not None
+                and entry.body_rect is not None
+                and entry.body_rect.contains(local)
+            ):
+                return entry, QPointF(
+                    float(local.x() - entry.body_rect.x()), float(local.y() - entry.body_rect.y())
+                )
+        return None
+
+    def begin_selection(self, index: Any, option: QStyleOptionViewItem, pos: QPoint) -> None:
+        hit = self._entry_at(index, option, pos)
+        if hit is None:
+            self._sel = None
+            return
+        entry, doc_pt = hit
+        if entry.doc is None:
+            self._sel = None
+            return
+        p = _doc_pos(entry.doc, doc_pt)
+        card = index.data(CardRole)
+        self._sel = _Selection(str(getattr(card, "id", "")), entry.doc, p, p)
+
+    def move_selection(self, index: Any, option: QStyleOptionViewItem, pos: QPoint) -> None:
+        if self._sel is None:
+            return
+        lay = self.layout_for(index, option)
+        if lay is None or lay.card_id != self._sel.card_id:
+            return  # drag left the originating card: keep the last in-card point
+        for entry in lay.entries:
+            doc = entry.doc
+            if doc is not None and doc is self._sel.doc and entry.body_rect is not None:
+                local = pos - option.rect.topLeft()
+                self._sel.b = _doc_pos(
+                    doc,
+                    QPointF(
+                        float(local.x() - entry.body_rect.x()),
+                        float(local.y() - entry.body_rect.y()),
+                    ),
+                )
+                return
+
+    def end_selection(self) -> str | None:
+        """Release: copy the range to the clipboard (or clear a bare click).
+        Returns the copied text, None when nothing was selected."""
+        sel = self._sel
+        if sel is None:
+            return None
+        lo, hi = (sel.a, sel.b) if sel.a <= sel.b else (sel.b, sel.a)
+        if hi - lo <= 0:
+            self._sel = None
+            return None
+        cur = QTextCursor(sel.doc)
+        cur.setPosition(lo)
+        cur.setPosition(hi, QTextCursor.MoveMode.KeepAnchor)
+        text = cur.selectedText().replace("\u2029", "\n").replace("\u2028", "\n")
+        _ = QApplication.clipboard().setText(text)
+        self.copied.emit(len(text))
+        return text
+
+    @staticmethod
+    def _sel_rects(doc: QTextDocument, lo: int, hi: int) -> list[QRectF]:
+        """Per-line highlight rects of ``doc[lo:hi]``, doc coordinates."""
+        out: list[QRectF] = []
+        block = doc.findBlock(lo)
+        last_pos = doc.findBlock(max(lo, hi - 1)).position()
+        while block.isValid() and block.position() <= last_pos:
+            b_lo = max(lo, block.position())
+            b_hi = min(hi, block.position() + block.length() - 1)
+            if b_hi > b_lo:
+                out.extend(_token_rects(doc, b_lo, b_hi - b_lo))
+            block = block.next()
+        return out
 
     # -- hover (visual only, never consumes the move event) ---------------------------
     def _update_hover(self, event: QEvent, index: Any, option: QStyleOptionViewItem) -> None:

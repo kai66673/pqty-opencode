@@ -69,6 +69,8 @@ _ANCHOR_CANDIDATES = HEAD_ABSORB_MAX + 2
 class ChatListView(QListView):
     #: a path/link inside a card was clicked: (absolute path, 1-based line or 0)
     fileRequested: Signal = Signal(str, int)
+    #: drag-selection in a card was released on a range: copied char count
+    copied: Signal = Signal(int)
 
     def __init__(self, controller: ChatController, parent: Any | None = None) -> None:
         super().__init__(parent)
@@ -83,6 +85,7 @@ class ChatListView(QListView):
         self.setItemDelegate(self._delegate)
         self.setModel(controller.model)
         _ = self._delegate.fileRequested.connect(self.fileRequested.emit)
+        _ = self._delegate.copied.connect(self.copied.emit)
 
         self.setWrapping(False)
         self.setFlow(QListView.Flow.TopToBottom)
@@ -678,14 +681,31 @@ class ChatListView(QListView):
         # sticky-scroll unpinning and the select-on-click live here, on the
         # raw viewport press - BEFORE the delegate runs its collapse/copy hit
         # actions, on either mouse button
-        if obj is self.viewport() and event.type() == QEvent.Type.MouseButtonPress:
-            self._set_pinned(False)
-            self._fold_fix = None  # the reader acted: realignment hands off
-            if isinstance(event, QMouseEvent) and event.button() in (
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.RightButton,
+        if obj is self.viewport() and isinstance(event, QMouseEvent):
+            et = event.type()
+            pos = event.position().toPoint()
+            if et == QEvent.Type.MouseButtonPress:
+                self._set_pinned(False)
+                self._fold_fix = None  # the reader acted: realignment hands off
+                if event.button() in (
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.RightButton,
+                ):
+                    self._select_card_at(self.indexAt(pos))
+                if event.button() == Qt.MouseButton.LeftButton:
+                    idx = self.indexAt(pos)  # drag-text selection anchor
+                    if idx.isValid():
+                        self._delegate.begin_selection(idx, self.item_option(idx), pos)
+            elif et == QEvent.Type.MouseMove and (event.buttons() & Qt.MouseButton.LeftButton):
+                idx = self.indexAt(pos)
+                if idx.isValid():
+                    self._delegate.move_selection(idx, self.item_option(idx), pos)
+                    self.viewport().update()  # the wash follows the drag
+            elif et == QEvent.Type.MouseButtonRelease and (
+                event.button() == Qt.MouseButton.LeftButton
             ):
-                self._select_card_at(self.indexAt(event.position().toPoint()))
+                _ = self._delegate.end_selection()  # copy range / clear bare click
+                self.viewport().update()
         return super().eventFilter(obj, event)
 
     def wheelEvent(self, event: Any) -> None:

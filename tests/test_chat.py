@@ -3324,3 +3324,55 @@ def test_user_fold_survives_older_page_on_a_cached_card(qapp: QApplication) -> N
     after = next(c for c in rig.model.cards() if c.id == "msg_a1")
     assert after is card and not after.collapsed, "the older page kept the user's fold"
     assert any(c.id == "msg_h0" for c in rig.model.cards()), "the full walk applied"
+
+
+# ---------------------------------------------------- drag-text selection (clipboard)
+SELECT_LONG = "Выделение текста мышью в карточке автоматически кладёт диапазон в клипборд."
+
+
+def _body_points(rig: Rig, row: int = 0) -> tuple[QPoint, QPoint]:
+    opt = rig.option_for(row)
+    lay = rig.view.delegate.layout_for(rig.model.index(row), opt)
+    assert lay is not None and lay.entries and lay.entries[0].body_rect is not None
+    br = lay.entries[0].body_rect
+    base = opt.rect.topLeft() + br.topLeft()
+    return base + QPoint(6, 6), base + QPoint(96, 6)
+
+
+def _send(vp, pos: QPoint, et: QEvent.Type, button=Qt.MouseButton.NoButton) -> None:
+    _ = QApplication.sendEvent(vp, _mouse(et, pos, button))
+
+
+def test_drag_selection_copies_range(qapp: QApplication) -> None:
+    rig = Rig(
+        qapp,
+        history=[{"id": "msg_l1", "type": "user", "text": SELECT_LONG, "time": {"created": 10}}],
+    )
+    copied: list[int] = []
+    _ = rig.view.copied.connect(copied.append)
+    p0, p1 = _body_points(rig)
+    vp = rig.view.viewport()
+    _send(vp, p0, QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+    _send(vp, p1, QEvent.Type.MouseMove, Qt.MouseButton.LeftButton)
+    _send(vp, p1, QEvent.Type.MouseButtonRelease, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    clip = QApplication.clipboard().text()
+    assert clip in SELECT_LONG and len(clip) > 3, f"copied {clip!r}"
+    assert copied == [len(clip)]
+    # the wash stays visible after release so the reader sees what was copied
+    assert rig.view.delegate._sel is not None
+
+
+def test_click_in_body_clears_and_never_copies(qapp: QApplication) -> None:
+    rig = Rig(
+        qapp,
+        history=[{"id": "msg_l1", "type": "user", "text": SELECT_LONG, "time": {"created": 10}}],
+    )
+    QApplication.clipboard().setText("SENTINEL")
+    p0, _p1 = _body_points(rig)
+    vp = rig.view.viewport()
+    _send(vp, p0, QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+    _send(vp, p0, QEvent.Type.MouseButtonRelease, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert QApplication.clipboard().text() == "SENTINEL"
+    assert rig.view.delegate._sel is None

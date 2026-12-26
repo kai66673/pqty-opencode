@@ -919,6 +919,9 @@ class OpenCodeChatWidget(QWidget):
         root.addWidget(self.view, 1)
         # click-to-open (Этап 5.3): delegate -> view -> widget public signal
         _ = self.view.fileRequested.connect(self.fileRequested.emit)
+        # drag-text selection auto-copy (user request 2026-12-27): the delegate
+        # puts the range on the clipboard; the footer confirms the size
+        _ = self.view.copied.connect(lambda n: self._status(f"скопировано: {n} симв."))
         # lazy history (item 10): pool-thread REST, applied via the store
         self.view.set_older_fetcher(self._start_older_fetch)
 
