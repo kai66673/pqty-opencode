@@ -74,6 +74,9 @@ class ChatListView(QListView):
         super().__init__(parent)
         self._controller: ChatController = controller
         self._pinned: bool = True
+        # (card id, was-visible-before) while a "Collapse card" fold still
+        # owes a selection-realignment pass (cleared by any reader input)
+        self._fold_fix: tuple[str, bool, int] | None = None
         self._delegate: RecursiveCardDelegate = RecursiveCardDelegate(
             on_toggle=controller.toggle_collapse, parent=self
         )
@@ -584,6 +587,7 @@ class ChatListView(QListView):
         card (empirically row 0 after a Ctrl+End jump to the bottom). The
         current move may itself scroll (EnsureVisible on oversized items), so
         the precise edge alignment is re-applied right after it."""
+        self._fold_fix = None  # deliberate key navigation wins over fold passes
         model = self.model()
         key = event.key()
         if model.rowCount() == 0 or key not in (Qt.Key.Key_Home, Qt.Key.Key_End):
@@ -676,12 +680,17 @@ class ChatListView(QListView):
         # actions, on either mouse button
         if obj is self.viewport() and event.type() == QEvent.Type.MouseButtonPress:
             self._set_pinned(False)
+            self._fold_fix = None  # the reader acted: realignment hands off
             if isinstance(event, QMouseEvent) and event.button() in (
                 Qt.MouseButton.LeftButton,
                 Qt.MouseButton.RightButton,
             ):
                 self._select_card_at(self.indexAt(event.position().toPoint()))
         return super().eventFilter(obj, event)
+
+    def wheelEvent(self, event: Any) -> None:
+        self._fold_fix = None  # the reader scrolled: realignment hands off
+        super().wheelEvent(event)
 
     # -- context menu (C19) --------------------------------------------------------
     def _on_context_menu(self, pos: QPoint) -> None:
@@ -775,7 +784,7 @@ class ChatListView(QListView):
                 menu,
                 "Collapse card",
                 not card.collapsed,
-                lambda: ctl.set_card_collapsed(card.id, True),
+                lambda: self._collapse_card_action(card.id),
             )
         if block.text:
             _ = menu.addAction("Copy", partial(QApplication.clipboard().setText, block.text))
@@ -802,7 +811,7 @@ class ChatListView(QListView):
                 menu,
                 "Collapse card",
                 not card.collapsed,
-                lambda: ctl.set_card_collapsed(card.id, True),
+                lambda: self._collapse_card_action(card.id),
             )
         collapsed, expanded = ctl.foldable_flags(card_id=card.id)
         # a folded card rescues the enablement: with everything already open
@@ -823,6 +832,67 @@ class ChatListView(QListView):
         if any(b.text.strip() for _bid, b, _p in iter_blocks(card)):
             _ = menu.addAction("Copy card", partial(self._copy_card, card.id))
         return menu if menu.actions() else None
+
+    def _collapse_card_action(self, card_id: str) -> None:
+        """ "Collapse card", then keep the selection in view (user
+        requirement): a card folded while the reader looked at a block in
+        its middle can end up entirely outside the viewport, the selected
+        card vanishing from the view; it is then realigned with its top edge
+        at the viewport top. QListView's own compensation during the apply
+        usually keeps the collapsed stub visible, but its DEFERRED size pass
+        (DetectSizes on the next turns) rewrites the scrollbar again - in a
+        live-shape repro it parks bar at max and the card flies above the
+        viewport - so correction passes run after the view settles as well.
+        The controller applies the fold synchronously (immediate schedule),
+        so doItemsLayout() materialises the new heights before each check.
+        Only a card that was visible before the fold (or the collapsed card
+        itself) is followed - an already stale selection is left alone - and
+        a card still at least partially visible is never moved."""
+        cur = self.currentIndex()
+        vr = self.visualRect(cur) if cur.isValid() else None
+        was_visible = bool(
+            vr is not None and vr.isValid() and vr.intersects(self.viewport().rect())
+        )
+        self._controller.set_card_collapsed(card_id, True)
+        # pass 0 runs inside the action for immediate geometry; Qt's own
+        # deferred size pass rewrites the scrollbar on later turns, so
+        # backoff passes keep re-checking while the fold is the newest fact
+        self._fold_fix = (card_id, was_visible, 0)
+        self._fold_realignment_pass()
+        _ = QTimer.singleShot(0, self._fold_realignment_pass)
+        _ = QTimer.singleShot(150, self._fold_realignment_pass)
+        _ = QTimer.singleShot(500, self._fold_realignment_pass)
+
+    def _fold_realignment_pass(self) -> None:
+        snap = self._fold_fix
+        if snap is None:
+            return  # the reader took over (key/press/wheel): hands off
+        card_id, was_visible, attempt = snap
+        card = self._controller.find_card(card_id)
+        if card is None or not card.collapsed:
+            self._fold_fix = None  # folded back / gone: nothing to align to
+            return
+        self.doItemsLayout()
+        cur = self.currentIndex()
+        if not cur.isValid():
+            self._fold_fix = None
+            return
+        vp = self.viewport().rect()
+        vr = self.visualRect(cur)
+        if not vr.isValid() or (vr.bottom() >= vp.top() and vr.top() <= vp.bottom()):
+            return  # in view (or not measured yet): owed nothing this pass
+        if cur.row() != self._controller.model.row_of(card_id) and not was_visible:
+            # an unrelated selection that was already out of view before the
+            # fold: not this action's business
+            self._fold_fix = None
+            return
+        self.scrollTo(cur, QAbstractItemView.ScrollHint.PositionAtTop)
+        if attempt < 3:
+            # a pass may act on the OLD height before Qt's deferred size
+            # re-detect lands: keep re-aiming (bounded) while the fold is
+            # still the newest action and the reader has not touched the view
+            self._fold_fix = (card_id, was_visible, attempt + 1)
+            _ = QTimer.singleShot(40 + 80 * attempt, self._fold_realignment_pass)
 
     @staticmethod
     def _fold_action(menu: QMenu, text: str, enabled: bool, slot: Callable[[], None]) -> None:

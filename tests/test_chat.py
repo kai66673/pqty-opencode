@@ -2042,6 +2042,121 @@ def test_expand_all_in_card_opens_a_folded_card_too(qapp: QApplication) -> None:
     assert rig.model.cards()[1].collapsed is False, "collapse-all leaves the card open"
 
 
+def test_collapse_card_realigns_a_selection_that_fell_out_of_view(
+    qapp: QApplication,
+) -> None:
+    """(user requirement) "Collapse card" must not leave the selected card
+    outside the viewport. QListView rewrites the geometry/scrollbar over
+    several event turns after a fold (deferred DetectSizes, its own
+    compensation, the view's follow-bottom sticky snap), and on tall cards
+    those later turns can park the bar so the collapsed card ends up
+    entirely above or below the viewport. The action arms realignment
+    passes across that window: when the current card is found out of view
+    it is brought back with its top edge at the top of the viewport (the
+    simulation below forces exactly that late drop so the pass is
+    exercised deterministically). Any reader input cancels the passes."""
+    hist: list[dict[str, Any]] = list(GIANT_HISTORY) + [
+        {"id": f"msg_t{i}", "type": "user", "text": f"tail {i}", "time": {"created": 100 + i}}
+        for i in range(15)
+    ]
+    rig = Rig(qapp, history=hist)
+    rig.view.setGeometry(0, 0, 720, 150)  # viewport far shorter than the card
+    rig.view.relayout_now()
+    qapp.processEvents()
+    model, view = rig.model, rig.view
+    card_row = model.row_of("msg_a1")
+    assert card_row >= 0
+
+    rig.controller.set_card_collapsed("msg_a1", False)  # open the C20 fold
+    rig.controller.set_collapsed_card("msg_a1", False)  # ...and all inner blocks
+    rig.controller.sync_now()
+    qapp.processEvents()
+    bar = view.verticalScrollBar()
+    assert _settle(rig, lambda: bar.maximum() > 500, timeout_ms=1000)
+    view.setCurrentIndex(model.index(card_row, 0))
+
+    view._collapse_card_action("msg_a1")
+    assert view._fold_fix is not None, "the fold arms its realignment window"
+
+    # simulate the late drop: a deferred pass of the view parks the bar at
+    # the very bottom - the collapsed card flies a thousand px above the
+    # viewport, the selected card vanishes from the view
+    bar.setValue(bar.maximum())
+    view.doItemsLayout()
+    vp = view.viewport().rect()
+    vr = view.visualRect(model.index(card_row, 0))
+    assert vr.bottom() < vp.top(), "the selection fell out of view above"
+
+    # a top-aligned row's visualRect sits one row-spacing (6 px) below the
+    # viewport edge; the scheduled passes must land inside their window
+    def top_aligned() -> bool:
+        vr = view.visualRect(model.index(card_row, 0))
+        return vr.isValid() and -2 <= vr.top() - vp.top() <= 10
+
+    assert _settle(rig, top_aligned, timeout_ms=1000), (
+        "the fell-out-of-view selection was realigned to the top"
+    )
+    # and it stays: no oscillation against the view's own passes
+    for _ in range(4):
+        QTest.qWait(25)
+        qapp.processEvents()
+    assert top_aligned(), "the realigned card holds its place"
+
+    # reader input wins: a deliberate key press cancels any pending pass
+    rig.controller.set_card_collapsed("msg_a1", False)
+    rig.controller.sync_now()
+    qapp.processEvents()
+    view._collapse_card_action("msg_a1")
+    assert view._fold_fix is not None
+    QTest.keyPress(view, Qt.Key.Key_B, Qt.KeyboardModifier.NoModifier)
+    assert view._fold_fix is None, "key navigation takes the wheel off the fold"
+
+
+def test_collapse_card_in_view_does_not_move_the_scrollbar(
+    qapp: QApplication,
+) -> None:
+    """The no-op half of the same requirement: a fold that keeps the selected
+    card (even partially) visible must not scroll the view - QListView's own
+    compensation result is left untouched."""
+    hist: list[dict[str, Any]] = list(GIANT_HISTORY) + [
+        {"id": f"msg_t{i}", "type": "user", "text": f"tail {i}", "time": {"created": 100 + i}}
+        for i in range(15)
+    ]
+    rig = Rig(qapp, history=hist)
+    rig.view.setGeometry(0, 0, 720, 150)
+    rig.view.relayout_now()
+    qapp.processEvents()
+    model, view = rig.model, rig.view
+    card_row = model.row_of("msg_a1")
+
+    rig.controller.set_card_collapsed("msg_a1", False)
+    rig.controller.set_collapsed_card("msg_a1", False)
+    rig.controller.sync_now()
+    qapp.processEvents()
+    view._set_pinned(False)  # the reader scrolled away from the bottom
+    bar = view.verticalScrollBar()
+    assert _settle(rig, lambda: bar.maximum() > 500, timeout_ms=1000)
+    bar.setValue(100)
+    assert _settle(
+        rig,
+        lambda: view.visualRect(model.index(card_row, 0)).intersects(view.viewport().rect()),
+        timeout_ms=1000,
+    )
+    view.setCurrentIndex(model.index(card_row, 0))
+    was = bar.value()
+
+    view._collapse_card_action("msg_a1")
+
+    # settle through the deferred-geometry window: the card stays visible and
+    # the bar never moves (Qt keeps it anchored mid-card, our passes abstain)
+    for _ in range(12):
+        QTest.qWait(25)
+        qapp.processEvents()
+    assert bar.value() == was, "an in-view fold does not move the reader"
+    vr = view.visualRect(model.index(card_row, 0))
+    assert vr.isValid() and vr.intersects(view.viewport().rect()), "card stays in view"
+
+
 def test_card_fold_keeps_inner_block_fold_state(qapp: QApplication) -> None:
     """Card fold and block fold are orthogonal layers: folding the turn hides
     the entries but not their state; unfolding restores every inner toggle."""
