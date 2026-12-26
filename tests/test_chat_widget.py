@@ -1463,6 +1463,8 @@ def test_slash_popup_opens_completes_and_closes(wrig: WRig) -> None:
     QTest.keyClick(inp, Qt.Key.Key_Return)
     qapp.processEvents()
     assert inp.toPlainText() == "/rename "
+    # cursor lands at the end, not at 0 (live report 2026-12-27)
+    assert inp.textCursor().position() == len("/rename ")
     assert not inp._cmd_popup.isVisible()
     inp.setPlainText("/no")
     qapp.processEvents()
@@ -1484,19 +1486,23 @@ def test_slash_help_and_models_menus(wrig: WRig) -> None:
     menu = w._models_menu()
     acts = [a for a in menu.actions() if a.isEnabled()]
     assert acts, "FakeClient carries one model"
-    acts[0].trigger()  # pick arms the model for the next prompt
-    assert w._next_model == "fake-model"
+    acts[0].trigger()  # pick switches the session model right away
+    # FakeClient's model carries no providerID -> ("", "fake-model")
+    assert wrig.client.model_sets == [("ses_1", "", "fake-model")]
+    assert "fake-model" in w.status_label.text()
 
 
-def test_next_model_threads_into_prompt(wrig: WRig) -> None:
-    """The /models pick rides the next prompt as the model kwarg (api.prompt
-    carries it; unset stays out of the body)."""
+def test_models_pick_never_rides_the_prompt(wrig: WRig) -> None:
+    """Regression for the live report: the server prompt endpoint carries no
+    model field (OpenAPI 2.6.7) - a pick must switch the session model via
+    the dedicated endpoint, not arm the next prompt."""
     wrig.open()
     w = wrig.widget
     captured: list[Any] = []
     w._spawn = lambda task, handler: captured.append(task)  # type: ignore[method-assign]
+    acts = [a for a in w._models_menu().actions() if a.isEnabled()]
+    acts[0].trigger()
     w.send_prompt("hi")
-    assert captured[0]._model is None
-    w._set_next_model("p/m")
-    w.send_prompt("hi")
-    assert captured[1]._model == "p/m"
+    assert wrig.client.model_sets  # the switch fired at pick time
+    task = captured[0]
+    assert not hasattr(task, "_model"), "no per-prompt model plumbing left"

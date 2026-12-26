@@ -201,6 +201,18 @@ class OpenCodeClient:
     def delete_session(self, session_id: str) -> None:
         _ = _check(self._client.delete(f"/api/session/{session_id}"))
 
+    def set_session_model(self, session_id: str, provider_id: str, model_id: str) -> None:
+        """Switch the session's model: ``POST /api/session/{id}/model`` with
+        ``{"model": {"id", "providerID"}}`` (live OpenAPI on 2.6.7). The prompt
+        endpoint carries no model field, so a session-level switch is the only
+        verb - the pick must fire here, not ride the next prompt."""
+        _ = _check(
+            self._client.post(
+                f"/api/session/{session_id}/model",
+                json={"model": {"id": model_id, "providerID": provider_id}},
+            )
+        )
+
     def list_models(self) -> list[dict[str, Any]]:
         return self._get("/api/model").json().get("data", [])
 
@@ -277,15 +289,10 @@ class OpenCodeClient:
         files: list[dict[str, Any]] | None = None,
         agents: list[dict[str, Any]] | None = None,
         skills: list[dict[str, Any]] | None = None,
-        model: str | None = None,
     ) -> dict[str, Any]:
         """Queue a user message and start the agent; returns once queued.
 
-        Pass a stable ``message_id`` (``msg_``-prefixed) to make retries idempotent.
-        ``model`` (``providerID/modelID``) overrides the session's model for
-        this prompt only (the slash-command ``/models`` pick); omitted when
-        unset, so servers that do not know the field never see it.
-        """
+        Pass a stable ``message_id`` (``msg_``-prefixed) to make retries idempotent."""
         body: dict[str, Any] = {"text": text}
         if message_id:
             body["id"] = message_id
@@ -295,8 +302,6 @@ class OpenCodeClient:
             body["agents"] = agents
         if skills:
             body["skills"] = skills
-        if model:
-            body["model"] = model
         return self._post(f"/api/session/{session_id}/prompt", body).json()["data"]
 
     def interrupt(self, session_id: str, *, resume: bool = False) -> dict[str, Any]:

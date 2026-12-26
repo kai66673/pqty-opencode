@@ -129,7 +129,6 @@ class StoreClient(Protocol):
         files: list[dict[str, Any]] | None = None,
         agents: list[dict[str, Any]] | None = None,
         skills: list[dict[str, Any]] | None = None,
-        model: str | None = None,
     ) -> dict[str, Any]: ...
 
     def interrupt(self, session_id: str, /, *, resume: bool = False) -> dict[str, Any]: ...
@@ -143,6 +142,8 @@ class StoreClient(Protocol):
     ) -> dict[str, Any]: ...
 
     def rename_session(self, session_id: str, title: str, /) -> None: ...
+
+    def set_session_model(self, session_id: str, provider_id: str, model_id: str, /) -> None: ...
 
     def delete_session(self, session_id: str, /) -> None: ...
 
@@ -770,6 +771,12 @@ class OpenCodeSessionStore(QObject):
         self._client.rename_session(session_id, title)
         self._session_cache = None
         self.sessionListChanged.emit()
+
+    def set_session_model(self, session_id: str, provider_id: str, model_id: str) -> None:
+        """Switch the session's model (POST /api/session/{id}/model on 2.6.7).
+        Session-level state on the server: the next prompt runs on the new
+        model; nothing in-memory to invalidate (the model rides messages)."""
+        self._client.set_session_model(session_id, provider_id, model_id)
 
     def delete_session(self, session_id: str) -> None:
         """V2 DELETE -> 204 (``session.deleted`` follows via SSE, like above).

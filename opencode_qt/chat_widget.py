@@ -43,6 +43,7 @@ from PySide6.QtGui import (
     QKeyEvent,
     QPalette,
     QResizeEvent,
+    QTextCursor,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -219,7 +220,6 @@ class _PromptTask(QRunnable):
         text: str,
         message_id: str,
         files: list[dict[str, object]] | None,
-        model: str | None = None,
     ) -> None:
         super().__init__()
         self._store = store
@@ -227,15 +227,12 @@ class _PromptTask(QRunnable):
         self._text = text
         self._mid = message_id
         self._files = files
-        self._model = model
         self.signals = _PromptSignals()
 
     def run(self) -> None:
         kwargs: dict[str, Any] = {"message_id": self._mid}
         if self._files:
             kwargs["files"] = self._files
-        if self._model:
-            kwargs["model"] = self._model
         try:
             self._store.send_prompt(self._sid, self._text, **kwargs)
             error = ""
@@ -264,13 +261,21 @@ class ChatInput(QPlainTextEdit):
         # our overrides do the work.
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
-        # slash-command popup (user request 2026-12-27): QCompleter does not
-        # attach to QPlainTextEdit (no setCompleter; setWidget does not pop),
-        # so the popup is a small frameless list above the input - Up/Down
-        # move, Enter/Tab completes, Esc closes; a leading "/" opens it
-        self._cmd_popup = QListWidget(self)
+        # slash-command popup (user request 2026-12-27): a NoFocus CHILD list
+        # overlay above the input - NOT a top-level Qt.Popup window. A real
+        # popup window grabs keyboard focus on show (live report: Enter did
+        # nothing), and the WA_ShowWithoutActivating workaround breaks show()
+        # outright on wayland/offscreen ("Failed to create grabbing popup").
+        # A NoFocus child keeps the input focused: keyPressEvent routing
+        # stays authoritative (Enter/Tab/Esc/arrows) and mouse picks work.
+        host = self.parentWidget() or self
+        self._cmd_host = host
+        self._cmd_popup = QListWidget(host)
         self._cmd_popup.setObjectName("command-popup")
-        self._cmd_popup.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._cmd_popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # an unshown child list still turns visible together with the window
+        # (Qt quirk, probe-verified) - park it hidden explicitly
+        self._cmd_popup.hide()
         self._cmd_popup.itemClicked.connect(self._cmd_pick_item)
         self.textChanged.connect(self._refresh_cmd_popup)
 
@@ -291,13 +296,27 @@ class ChatInput(QPlainTextEdit):
         row_h = popup.sizeHintForRow(0) or 24
         height = row_h * len(names) + 6
         popup.setFixedSize(self.width(), height)
-        top = self.mapToGlobal(self.rect().topLeft())
-        popup.move(top.x(), top.y() - height)
+        # child overlay: place above the input in host coordinates and raise
+        # it over the list behind (the host is the chat widget itself)
+        top = self.mapTo(self._cmd_host, QPoint(0, 0))
+        popup.move(top.x(), max(top.y() - height, 0))
+        popup.raise_()
         popup.show()
 
     def _cmd_pick_item(self, item: QListWidgetItem) -> None:
-        self.setPlainText(item.text() + " ")  # textChanged re-hides the popup
+        self.insert_command(item.text())
+
+    def insert_command(self, text: str) -> None:
+        """Put a command in the input ready for its argument: setPlainText
+        parks the cursor at 0, so move it to the end (live report
+        2026-12-27); textChanged re-hides the popup."""
+        self.setPlainText(text + " ")
+        self.moveCursor(QTextCursor.MoveOperation.End)
         self.setFocus()
+
+    def focusOutEvent(self, event: Any) -> None:
+        self._hide_cmd_popup()
+        super().focusOutEvent(event)
 
     def _pick_cmd(self) -> None:
         if self._cmd_popup.count():
@@ -970,10 +989,8 @@ class OpenCodeChatWidget(QWidget):
         self.input.abortRequested.connect(self.abort)
         _ = self.input.filesDropped.connect(self.attach_files)  # C23 drag & drop
         _ = self.input.textChanged.connect(lambda: self._chips_timer.start())
-        # slash commands (user request 2026-12-27): registry + the model
-        # override armed by /models; the popup lives in ChatInput (QCompleter
-        # does not attach to QPlainTextEdit)
-        self._next_model: str | None = None
+        # slash commands (user request 2026-12-27): registry; the popup
+        # lives in ChatInput (QCompleter does not attach to QPlainTextEdit)
         self._cmd_handlers: dict[str, Callable[[str], None]] = {
             "rename": self._cmd_rename,
             "models": self._cmd_models,
@@ -1544,7 +1561,7 @@ class OpenCodeChatWidget(QWidget):
         files: list[dict[str, object]] | None = (
             [a.to_prompt_file() for a in pending] if pending else None
         )
-        task = _PromptTask(self._store, self._sid, text, mid, files, self._next_model)
+        task = _PromptTask(self._store, self._sid, text, mid, files)
         # bound slot receiver: _spawn queues the finished() signal onto the GUI
         # thread and keeps a reference until it fires (no GC race)
         self._spawn(task, self._on_prompt_sent)
@@ -1597,8 +1614,8 @@ class OpenCodeChatWidget(QWidget):
         menu.exec(pos - QPoint(0, menu.sizeHint().height()))
 
     def _models_menu(self) -> QMenu:
-        """Popup picker for /models: choosing a model arms it for the next
-        prompt (api.prompt carries it; the widget keeps it until changed)."""
+        """Popup picker for /models: choosing a model switches the session
+        model right away (POST /api/session/{id}/model)."""
         menu = QMenu(self.input)
         menu.setAccessibleName("models-menu")
         try:
@@ -1609,18 +1626,27 @@ class OpenCodeChatWidget(QWidget):
         for m in models:
             pid = str(m.get("providerID") or "")
             mid = str(m.get("id") or m.get("modelID") or "")
-            label = f"{pid}/{mid}" if pid and mid else (mid or pid or str(m))
-            data = f"{pid}/{mid}" if pid and mid else label
+            label = str(m.get("name") or "") or (f"{pid}/{mid}" if pid and mid else str(m))
             act = menu.addAction(label)
-            act.setData(data)
-            act.triggered.connect(lambda _checked=False, d=data: self._set_next_model(str(d)))
+            act.setData((pid, mid))
+            act.triggered.connect(lambda _checked=False, p=pid, i=mid: self._on_model_pick(p, i))
         if not menu.actions():
             menu.addAction("нет доступных моделей").setEnabled(False)
         return menu
 
-    def _set_next_model(self, model: str) -> None:
-        self._next_model = model
-        self._status(f"модель следующего промта: {model}")
+    def _on_model_pick(self, provider_id: str, model_id: str) -> None:
+        """/models pick: switch the session model NOW (POST /api/session/
+        {id}/model) - the server has no per-prompt model field, so arming the
+        next prompt would silently do nothing (live report)."""
+        if self._sid is None:
+            return
+        try:
+            self._store.set_session_model(self._sid, provider_id, model_id)
+        except Exception as exc:
+            self._show_error(f"model switch failed: {exc}")
+            return
+        label = f"{provider_id}/{model_id}" if provider_id else model_id
+        self._status(f"модель сессии: {label}")
 
     def _cmd_help(self, _args: str) -> None:
         menu = self._help_menu()
@@ -1632,7 +1658,7 @@ class OpenCodeChatWidget(QWidget):
         menu.setAccessibleName("help-menu")
         for name in sorted(_COMMAND_HELP):
             act = menu.addAction(f"/{name} — {_COMMAND_HELP[name]}")
-            act.triggered.connect(lambda _checked=False, n=name: self.input.setPlainText(f"/{n} "))
+            act.triggered.connect(lambda _checked=False, n=name: self.input.insert_command(f"/{n}"))
         return menu
 
     def _cmd_delete(self, _args: str) -> None:

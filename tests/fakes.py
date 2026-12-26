@@ -153,6 +153,7 @@ class FakeClient:
             ]
         )
         self.renames: list[tuple[str, str]] = []
+        self.model_sets: list[tuple[str, str, str]] = []
         self.deletions: list[str] = []
         #: per-session REST call counters (cache-effectiveness tests)
         self.message_calls: dict[str, int] = {}
@@ -267,6 +268,9 @@ class FakeClient:
         for row in self.sessions:
             if row.get("id") == sid:
                 row["title"] = title
+
+    def set_session_model(self, sid: str, provider_id: str, model_id: str) -> None:
+        self.model_sets.append((sid, provider_id, model_id))
 
     def delete_session(self, sid: str) -> None:
         self.deletions.append(sid)
