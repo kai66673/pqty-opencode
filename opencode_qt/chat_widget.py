@@ -1,9 +1,12 @@
 """OpenCodeChatWidget - the embeddable interactive chat (Этап 4).
 
-Composition: session header (combo + new session + state + stop),
-:class:`ChatListView`, inline permission and question-form bars (not modals)
-and a prompt input (Enter sends, Shift+Enter inserts a newline, Esc
-interrupts). History and session lists are fetched on a background thread
+Composition: :class:`ChatListView`, inline permission and question-form bars
+(not modals), a prompt input (Enter sends, Shift+Enter inserts a newline, Esc
+interrupts) and the session FOOTER at the very bottom (combo + new session +
+abort + context meter + state dot): the reading column starts at the top and
+the whole strip must fit a 200 px-wide dock (user request 2026-12-26) -
+below 280 px the combo and the meter give way to an icon picker and hide.
+History and session lists are fetched on a background thread
 pool - httpx clients are thread-safe, so workers only do REST and hand
 results back via queued Qt signals; all store/model mutation stays on the GUI
 thread.
@@ -22,13 +25,14 @@ import time
 from collections.abc import Iterable
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
     QKeyEvent,
     QPalette,
+    QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -39,6 +43,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -76,6 +81,19 @@ _CTX_STYLES = {
     "warm": "QProgressBar::chunk { background: #d9a13c; }",
     "hot": "QProgressBar::chunk { background: #cf4d45; }",
 }
+
+#: footer state-dot colour per agent state (the word itself lives in the
+#: dot's tooltip - the text label is gone, the colour carries the glance)
+_STATE_DOT = {
+    AgentState.IDLE.value: "#7f8c8d",
+    AgentState.RUNNING.value: "#2f81f7",
+    AgentState.WAITING_PERMISSION.value: "#e8833a",
+    AgentState.WAITING_FORM.value: "#8e6cc3",
+}
+
+#: footer width below which the session combo steps aside for an icon
+#: picker and the fixed 90 px context meter hides (200 px dock budget)
+_NARROW_FOOTER_PX = 280
 
 _msg_seq = itertools.count(1)
 
@@ -741,17 +759,31 @@ class OpenCodeChatWidget(QWidget):
 
         self.combo = QComboBox(self)
         self.combo.setAccessibleName("session-picker")
-        self.combo.setMinimumWidth(220)
+        # footer budget (200 px dock): the picker is the stretch element and
+        # the only one that gives way - long titles elide on their own (the
+        # style ellipses what does not fit; the full name lives in the
+        # tooltip), and below _NARROW_FOOTER_PX it steps aside for the icon
+        # picker (resizeEvent), so nothing forces a wide floor
         self.combo.activated.connect(self._on_combo_pick)
-        self.new_btn = QPushButton("Новая", self)
+        self.sess_btn = QToolButton(self)
+        self.sess_btn.setObjectName("session-menu-button")
+        self.sess_btn.setText("☰")
+        self.sess_btn.setAccessibleName("session-menu")
+        self.sess_btn.setToolTip("Сессии")
+        self.sess_btn.clicked.connect(self._fill_sess_menu)
+        self.sess_btn.setVisible(False)  # resizeEvent flips it in narrow mode
+        self.new_btn = QPushButton("+", self)
         self.new_btn.setAccessibleName("new-session")
+        self.new_btn.setToolTip("Новая сессия")
         self.new_btn.clicked.connect(self.new_session)
-        self.stop_btn = QPushButton("Abort", self)
+        self.stop_btn = QPushButton("■", self)
         self.stop_btn.setAccessibleName("abort")
+        self.stop_btn.setToolTip("Прервать ответ агента")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.abort)
-        self.state_label = QLabel("idle", self)
+        self.state_label = QLabel("", self)
         self.state_label.setObjectName("agent-state")
+        self._set_state_dot("idle")
         # context-window meter: fill bar + compact numbers + breakdown tooltip
         self.ctx_bar = QProgressBar(self)
         self.ctx_bar.setObjectName("ctx-bar")
@@ -762,6 +794,8 @@ class OpenCodeChatWidget(QWidget):
         self.ctx_bar.setStyleSheet(_CTX_STYLES["normal"])
         self.ctx_label = QLabel("ctx —", self)
         self.ctx_label.setObjectName("ctx-label")
+        self.ctx_label.setVisible(False)  # numbers live in the bar's tooltip
+        self._ctx_wanted = True
         self._ctx_timer: QTimer = QTimer(self)
         self._ctx_timer.setSingleShot(True)
         self._ctx_timer.setInterval(300)
@@ -769,16 +803,6 @@ class OpenCodeChatWidget(QWidget):
         self.status_label = QLabel("", self)  # transient errors land here
         self.status_label.setObjectName("chat-status")
         self.status_label.setWordWrap(False)
-        header = QHBoxLayout()
-        header.setContentsMargins(6, 4, 6, 0)
-        header.addWidget(self.combo, 1)
-        header.addWidget(self.new_btn)
-        header.addWidget(self.stop_btn)
-        header.addWidget(self.ctx_bar)
-        header.addWidget(self.ctx_label)
-        header.addWidget(self.state_label)
-        header.addWidget(self.status_label, 1)
-        root.addLayout(header)
 
         self.view = ChatListView(self._controller, self)
         root.addWidget(self.view, 1)
@@ -856,6 +880,24 @@ class OpenCodeChatWidget(QWidget):
         _ = self.input.textChanged.connect(lambda: self._chips_timer.start())
         root.addWidget(self.input)
 
+        # FOOTER (user request 2026-12-26): the session strip moved from the
+        # top to the very bottom - the reading column starts at the top and
+        # the controls ride under the input. One row that must survive a
+        # 200 px dock: combo elides (icon picker + hidden meter below
+        # _NARROW_FOOTER_PX via resizeEvent), new/abort are glyphs, state is
+        # a dot, status stretches and ellipses with the full text in its
+        # tooltip.
+        footer = QHBoxLayout()
+        footer.setContentsMargins(6, 2, 6, 4)
+        footer.addWidget(self.combo, 1)
+        footer.addWidget(self.sess_btn)
+        footer.addWidget(self.new_btn)
+        footer.addWidget(self.stop_btn)
+        footer.addWidget(self.ctx_bar)
+        footer.addWidget(self.state_label)
+        footer.addWidget(self.status_label, 1)
+        root.addLayout(footer)
+
         _ = store.agentStateChanged.connect(self._on_agent_state)
         # per-message tokens land through step.ended / history -> the model's
         # messageChanged; session-cumulative usage only refreshes the tooltip.
@@ -902,7 +944,7 @@ class OpenCodeChatWidget(QWidget):
         self.status_label.setText("")
         # stale state must not linger: store only emits on *transitions*, so
         # re-read the actual value once the load completes (helpers below)
-        self.state_label.setText("...")
+        self._set_state_dot("...")
         self.stop_btn.setEnabled(False)
         self.sessionChanged.emit(session_id)
         if background:
@@ -930,6 +972,7 @@ class OpenCodeChatWidget(QWidget):
         self._sync_combo(None)
         self.status_label.setText("")
         self.state_label.setText("")
+        self.state_label.setToolTip("")
         self.stop_btn.setEnabled(False)
         self.sessionChanged.emit("")
 
@@ -1001,11 +1044,58 @@ class OpenCodeChatWidget(QWidget):
         if session_id == self._sid:  # cumulative usage only feeds the tooltip
             self._ctx_timer.start()
 
+    def minimumSizeHint(self) -> QSize:
+        """(user request 2026-12-26) the footer must survive a 200 px dock.
+        The WIDE-mode hints (combo floor + fixed 90 px meter) must not pin
+        the widget above that: narrow mode swaps the combo for an icon and
+        hides the meter, and the real footprint at 200 px is far below."""
+        hint = super().minimumSizeHint()
+        return QSize(200, hint.height())
+
+    # -- footer helpers (user request 2026-12-26: bottom strip, 200 px) -------
+    def _set_state_dot(self, word: str, color: str | None = None) -> None:
+        """The state indicator is a coloured dot; the word itself lives in
+        the tooltip (a text label does not fit the 200 px budget)."""
+        self.state_label.setText("●")
+        self.state_label.setStyleSheet(f"color: {color or '#7f8c8d'};")
+        self.state_label.setToolTip(word)
+
+    def _apply_ctx_meter(self) -> None:
+        """The fixed 90 px meter is the one footer element that does not
+        squeeze - below the narrow threshold it steps aside (the numbers
+        live in its tooltip)."""
+        self.ctx_bar.setVisible(self._ctx_wanted and self.width() >= _NARROW_FOOTER_PX)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        narrow = self.width() < _NARROW_FOOTER_PX
+        # the picker flips with the meter: long session titles cannot elide
+        # into 200 px, so narrow mode swaps the combo for an icon that opens
+        # the same list as a popup menu
+        self.combo.setVisible(not narrow)
+        self.sess_btn.setVisible(narrow)
+        self._apply_ctx_meter()
+
+    def _fill_sess_menu(self, _button: QToolButton) -> None:
+        menu = QMenu(self.sess_btn)
+        menu.setAccessibleName("session-menu-popup")
+        for i in range(self.combo.count()):
+            sid = self.combo.itemData(i)
+            act = menu.addAction(self.combo.itemText(i))
+            act.setToolTip(str(sid))
+            act.triggered.connect(
+                lambda _checked=False, d=sid: (
+                    self.set_session(str(d)) if isinstance(d, str) else None
+                )
+            )
+        _ = menu.exec(self.sess_btn.mapToGlobal(self.sess_btn.rect().bottomLeft()))
+
     def _refresh_ctx(self) -> None:
         stats = self._store.context_stats(self._sid) if self._sid else None
         if stats is None:
             self.ctx_label.setText("ctx —")
-            self.ctx_bar.setVisible(True)
+            self._ctx_wanted = True
+            self._apply_ctx_meter()
             self.ctx_bar.setValue(0)
             self.ctx_bar.setToolTip("")
             self.ctx_label.setToolTip("")
@@ -1014,7 +1104,8 @@ class OpenCodeChatWidget(QWidget):
         used = int(stats.get("used") or 0)
         if limit:
             pct = used / limit * 100.0
-            self.ctx_bar.setVisible(True)
+            self._ctx_wanted = True
+            self._apply_ctx_meter()
             self.ctx_label.setText(f"ctx {_fmt_tokens(used)}/{_fmt_tokens(limit)} {pct:.0f}%")
             self.ctx_bar.setValue(min(1000, int(pct * 10)))  # bar clamps, text does not
             bucket = "hot" if pct >= 90 else "warm" if pct >= 70 else "normal"
@@ -1022,7 +1113,8 @@ class OpenCodeChatWidget(QWidget):
         else:
             # unknown model limit: no bar at all (an empty thin frame just
             # looks like a broken widget)
-            self.ctx_bar.setVisible(False)
+            self._ctx_wanted = False
+            self._apply_ctx_meter()
             self.ctx_label.setText(f"ctx {_fmt_tokens(used)} / ?")
         model = stats.get("model") or "?"
         cost = stats.get("cost")
@@ -1109,10 +1201,12 @@ class OpenCodeChatWidget(QWidget):
         for i in range(self.combo.count()):
             if self.combo.itemData(i) == session_id:
                 self.combo.setCurrentIndex(i)
+                self.combo.setToolTip(self.combo.itemText(i))
                 return
         self.combo.blockSignals(True)
         self.combo.addItem(session_id, session_id)
         self.combo.setCurrentIndex(self.combo.count() - 1)
+        self.combo.setToolTip(session_id)
         self.combo.blockSignals(False)
 
     def _on_combo_pick(self, index: int) -> None:
@@ -1403,12 +1497,13 @@ class OpenCodeChatWidget(QWidget):
             AgentState.WAITING_PERMISSION.value: "waiting permission",
             AgentState.WAITING_FORM.value: "waiting answer",
         }
-        self.state_label.setText(glyph.get(state, state))
+        self._set_state_dot(glyph.get(state, state), _STATE_DOT.get(state))
         self.stop_btn.setEnabled(state != AgentState.IDLE.value)
         self.agentStateChanged.emit(state)
 
     def _show_error(self, message: str) -> None:
         self.status_label.setText(message)
+        self.status_label.setToolTip(message)
         self.status_label.setProperty("error", True)
         style = self.status_label.style()
         _ = style.unpolish(self.status_label)

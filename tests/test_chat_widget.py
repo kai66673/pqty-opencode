@@ -365,7 +365,7 @@ def test_stop_button_reflects_agent_state(wrig: WRig) -> None:
     wrig.store._on_raw_event(ev("s1", "session.execution.started", {"sessionID": "ses_1"}))
     wrig.wait(20)
     assert wrig.widget.stop_btn.isEnabled()
-    assert "running" in wrig.widget.state_label.text()
+    assert "running" in wrig.widget.state_label.toolTip()  # dot: word in tooltip
     wrig.widget.stop_btn.click()
     assert wrig.client.interrupts
     wrig.store._on_raw_event(ev("s2", "session.execution.succeeded", {"sessionID": "ses_1"}))
@@ -557,9 +557,9 @@ def test_switch_streams_and_back(qapp: QApplication) -> None:
 
         rig.widget.set_session("ses_b")
         assert rig.wait_until(b_loaded)
-        # the state label must never show the previous session's state
-        assert rig.widget.state_label.text() == "idle", (
-            f"stale state label: {rig.widget.state_label.text()!r}"
+        # the state dot must never carry the previous session's state
+        assert rig.widget.state_label.toolTip() == "idle", (
+            f"stale state dot: {rig.widget.state_label.toolTip()!r}"
         )
 
         # and back: A keeps its streamed content (already-loaded path)
@@ -632,13 +632,41 @@ def test_events_during_async_window_survive_snapshot(qapp: QApplication) -> None
 
 
 # ---------------------------------------------------------- context meter
-def test_context_meter_in_header(qapp: QApplication) -> None:
+def test_context_meter_in_footer(qapp: QApplication) -> None:
     wrig = WRig(qapp, client=FakeClient())  # default HISTORY carries tokens
     try:
         wrig.open()
         assert wrig.widget.ctx_label.text() == "ctx 640/100k 1%"
         assert wrig.widget.ctx_bar.value() == 6  # permille
         assert "prompt input" in wrig.widget.ctx_label.toolTip()
+    finally:
+        wrig.window.deleteLater()
+        qapp.processEvents()
+
+
+def test_footer_at_bottom_and_narrow_mode(qapp: QApplication) -> None:
+    """(user request 2026-12-26) the session strip moved from the top to the
+    very bottom of the widget (below the input) and must survive a 200 px
+    dock: below the narrow threshold the combo steps aside for an icon
+    picker and the fixed-width context meter hides."""
+    wrig = WRig(qapp)
+    try:
+        wrig.open()
+        w = wrig.widget
+        # the footer is the last row: the picker sits below the input
+        assert w.combo.y() > w.input.y(), "session strip moved below the input"
+        assert w.combo.minimumWidth() < 200, "no wide floor on the picker"
+        # wide: combo visible, meter visible, icon picker hidden
+        assert w.combo.isVisible() and not w.sess_btn.isVisible()
+        assert w.ctx_bar.isVisible()
+        # narrow: the picker flips to its icon, the meter gives way
+        wrig.window.resize(200, 500)
+        qapp.processEvents()
+        assert not w.combo.isVisible()
+        assert w.sess_btn.isVisible()
+        assert not w.ctx_bar.isVisible()
+        assert w.new_btn.isVisible() and w.stop_btn.isVisible()
+        assert w.state_label.isVisible()
     finally:
         wrig.window.deleteLater()
         qapp.processEvents()
@@ -808,7 +836,7 @@ def test_form_bar_appears_validates_and_replies(wrig: WRig) -> None:
     _askq(wrig)
     bar = wrig.widget.forms
     assert bar.isVisible()
-    assert "waiting answer" in wrig.widget.state_label.text()
+    assert "waiting answer" in wrig.widget.state_label.toolTip()
     submit = _submit(bar)
     assert not submit.isEnabled(), "the placeholder combo selection is not an answer"
     combo = bar.findChild(QComboBox)
@@ -823,7 +851,7 @@ def test_form_bar_appears_validates_and_replies(wrig: WRig) -> None:
     assert wrig.client.form_replies == [("ses_1", "frm_q1", {"q0": "Beta", "q1": ["X"]})]
     wrig.wait(50)
     assert not bar.isVisible()  # optimistic resolve hides the form
-    assert "running" not in wrig.widget.state_label.text()
+    assert "running" not in wrig.widget.state_label.toolTip()
 
 
 def test_form_bar_custom_option_beats_combo(wrig: WRig) -> None:
@@ -1052,7 +1080,7 @@ def test_form_answered_by_other_client_just_vanishes(wrig: WRig) -> None:
     submit.click()
     wrig.wait(50)
     assert not bar.isVisible(), "settled-elsewhere is not a user error"
-    assert "waiting answer" not in wrig.widget.state_label.text()
+    assert "waiting answer" not in wrig.widget.state_label.toolTip()
 
 
 def test_form_reply_transport_error_keeps_bar(wrig: WRig) -> None:

@@ -1372,3 +1372,40 @@ Enablement пункта меню: `has_collapsed_blocks or card.collapsed` — �
 Проверка: `test_collapse_card_realigns_a_selection_that_fell_out_of_view`,
 `test_collapse_card_in_view_does_not_move_the_scrollbar` (свёртка не
 трогает полосу, когда карточка остаётся видимой).
+
+### 10.27 Футер виджета: сессия вниз, бюджет 200 px (2026-12-27)
+
+Пожелание пользователя: перенести хидер виджета чата вниз и обеспечить
+сжатие по ширине до 200px; состав элементов футера согласован в диалоге
+(combo+элайз vs иконка — «совместить, так как названия сессий могут быть
+длинными»; Abort — держать место иконкой; состояние — точка).
+
+Было: `QHBoxLayout` в начале корневого layouts — combo (min-width 220!) +
+«Новая» + «Abort» + ctx-бар + ctx-label + state + status. Стало: тот же
+набор последним рядком корневого layouts (после `ChatInput`), переименован
+в футер; лента начинается с верха.
+
+Бюджет 200px и деградации (порог `_NARROW_FOOTER_PX = 280`):
+
+- combo: min-width снят, стиль сам элайзит длинные названия, полное имя
+  current-сессии — в тултипе (`_sync_combo`); ниже порога combo скрывается,
+  на его место встаёт иконка «☰» (`sess_btn`) с popup-меню из тех же
+  item-ов combo (`_fill_sess_menu`) — переключение в `resizeEvent`;
+- «Новая» → «+», «Abort» → «■» (тултипы сохранены; Abort держит место и
+  остаётся disabled вне хода — по выбору пользователя);
+- состояние: `state_label` — цветная точка «●» (`_STATE_DOT`: серый idle,
+  синий running, оранжевый waiting permission, фиолетовый waiting answer),
+  слово — в тултипе (`_set_state_dot`);
+- ctx-метр: фиксированные 90px — единственный не squee-щийся элемент,
+  ниже порога прячется (`_apply_ctx_meter` + `_ctx_wanted`), цифры и
+  разбивка уже жили в его тултипе;
+- status/ошибки: эллапс, полный текст — в тултипе (`_show_error`);
+- `minimumSizeHint` переопределён на 200px: wide-подсказки (floor combo +
+  метр) не должны прибивать виджет выше бюджета дока; в узком режиме
+  реальный footprint (~150px) укладывается с запасом.
+
+Проверка: `test_footer_at_bottom_and_narrow_mode` (футер под вводом, на
+200px combo уступил иконке, метр спрятался, глифы и точка на месте);
+прежние тесты состояния переведены с `state_label.text()` на `toolTip()`;
+`test_context_meter_in_footer` (бывш. «in_header»). 59 widget-тестов,
+9 сидов, ruff/basedpyright — чисто.
