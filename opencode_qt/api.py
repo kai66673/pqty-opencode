@@ -277,10 +277,14 @@ class OpenCodeClient:
         files: list[dict[str, Any]] | None = None,
         agents: list[dict[str, Any]] | None = None,
         skills: list[dict[str, Any]] | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Queue a user message and start the agent; returns once queued.
 
         Pass a stable ``message_id`` (``msg_``-prefixed) to make retries idempotent.
+        ``model`` (``providerID/modelID``) overrides the session's model for
+        this prompt only (the slash-command ``/models`` pick); omitted when
+        unset, so servers that do not know the field never see it.
         """
         body: dict[str, Any] = {"text": text}
         if message_id:
@@ -291,6 +295,8 @@ class OpenCodeClient:
             body["agents"] = agents
         if skills:
             body["skills"] = skills
+        if model:
+            body["model"] = model
         return self._post(f"/api/session/{session_id}/prompt", body).json()["data"]
 
     def interrupt(self, session_id: str, *, resume: bool = False) -> dict[str, Any]:

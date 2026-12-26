@@ -129,6 +129,7 @@ class StoreClient(Protocol):
         files: list[dict[str, Any]] | None = None,
         agents: list[dict[str, Any]] | None = None,
         skills: list[dict[str, Any]] | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]: ...
 
     def interrupt(self, session_id: str, /, *, resume: bool = False) -> dict[str, Any]: ...

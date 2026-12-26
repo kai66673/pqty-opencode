@@ -22,10 +22,20 @@ from __future__ import annotations
 import itertools
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QObject,
+    QPoint,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
@@ -43,7 +53,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -94,6 +107,18 @@ _STATE_DOT = {
 #: footer width below which the session combo steps aside for an icon
 #: picker and the fixed 90 px context meter hides (200 px dock budget)
 _NARROW_FOOTER_PX = 280
+
+#: slash commands (user request 2026-12-27): name -> help text shown in the
+#: autocomplete popup and the /help palette. A message starting with "/"
+#: never reaches the server - send() dispatches it here instead.
+_COMMAND_HELP = {
+    "rename": "переименовать сессию: /rename <заголовок>",
+    "models": "список моделей — выбор ставит модель следующего промта",
+    "new": "новая сессия",
+    "stop": "прервать ответ агента",
+    "delete": "удалить текущую сессию (нужно подтверждение)",
+    "help": "этот список команд",
+}
 
 _msg_seq = itertools.count(1)
 
@@ -194,6 +219,7 @@ class _PromptTask(QRunnable):
         text: str,
         message_id: str,
         files: list[dict[str, object]] | None,
+        model: str | None = None,
     ) -> None:
         super().__init__()
         self._store = store
@@ -201,12 +227,15 @@ class _PromptTask(QRunnable):
         self._text = text
         self._mid = message_id
         self._files = files
+        self._model = model
         self.signals = _PromptSignals()
 
     def run(self) -> None:
         kwargs: dict[str, Any] = {"message_id": self._mid}
         if self._files:
             kwargs["files"] = self._files
+        if self._model:
+            kwargs["model"] = self._model
         try:
             self._store.send_prompt(self._sid, self._text, **kwargs)
             error = ""
@@ -235,9 +264,65 @@ class ChatInput(QPlainTextEdit):
         # our overrides do the work.
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
+        # slash-command popup (user request 2026-12-27): QCompleter does not
+        # attach to QPlainTextEdit (no setCompleter; setWidget does not pop),
+        # so the popup is a small frameless list above the input - Up/Down
+        # move, Enter/Tab completes, Esc closes; a leading "/" opens it
+        self._cmd_popup = QListWidget(self)
+        self._cmd_popup.setObjectName("command-popup")
+        self._cmd_popup.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._cmd_popup.itemClicked.connect(self._cmd_pick_item)
+        self.textChanged.connect(self._refresh_cmd_popup)
+
+    # -- slash-command popup ----------------------------------------------------
+    def _refresh_cmd_popup(self) -> None:
+        first = self.toPlainText().lstrip().split("\n", 1)[0]
+        if not first.startswith("/") or " " in first:
+            self._hide_cmd_popup()
+            return
+        names = [f"/{n}" for n in sorted(_COMMAND_HELP) if f"/{n}".startswith(first)]
+        if not names or names == [first]:  # nothing left to complete
+            self._hide_cmd_popup()
+            return
+        popup = self._cmd_popup
+        popup.clear()
+        popup.addItems(names)
+        popup.setCurrentRow(0)
+        row_h = popup.sizeHintForRow(0) or 24
+        height = row_h * len(names) + 6
+        popup.setFixedSize(self.width(), height)
+        top = self.mapToGlobal(self.rect().topLeft())
+        popup.move(top.x(), top.y() - height)
+        popup.show()
+
+    def _cmd_pick_item(self, item: QListWidgetItem) -> None:
+        self.setPlainText(item.text() + " ")  # textChanged re-hides the popup
+        self.setFocus()
+
+    def _pick_cmd(self) -> None:
+        if self._cmd_popup.count():
+            self._cmd_pick_item(self._cmd_popup.currentItem())
+
+    def _hide_cmd_popup(self) -> None:
+        self._cmd_popup.hide()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
+        if self._cmd_popup.isVisible():
+            count = self._cmd_popup.count()
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and count:
+                step = 1 if key == Qt.Key.Key_Down else -1
+                self._cmd_popup.setCurrentRow((self._cmd_popup.currentRow() + step) % count)
+                event.accept()
+                return
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+                self._pick_cmd()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Escape:
+                self._hide_cmd_popup()
+                event.accept()
+                return
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not shift:
             self.sendRequested.emit()
@@ -885,6 +970,18 @@ class OpenCodeChatWidget(QWidget):
         self.input.abortRequested.connect(self.abort)
         _ = self.input.filesDropped.connect(self.attach_files)  # C23 drag & drop
         _ = self.input.textChanged.connect(lambda: self._chips_timer.start())
+        # slash commands (user request 2026-12-27): registry + the model
+        # override armed by /models; the popup lives in ChatInput (QCompleter
+        # does not attach to QPlainTextEdit)
+        self._next_model: str | None = None
+        self._cmd_handlers: dict[str, Callable[[str], None]] = {
+            "rename": self._cmd_rename,
+            "models": self._cmd_models,
+            "new": lambda _args: self.new_session(),
+            "stop": lambda _args: self.abort(),
+            "delete": self._cmd_delete,
+            "help": self._cmd_help,
+        }
         root.addWidget(self.input)
 
         # FOOTER (user request 2026-12-26): the session strip moved from the
@@ -1447,15 +1544,125 @@ class OpenCodeChatWidget(QWidget):
         files: list[dict[str, object]] | None = (
             [a.to_prompt_file() for a in pending] if pending else None
         )
-        task = _PromptTask(self._store, self._sid, text, mid, files)
+        task = _PromptTask(self._store, self._sid, text, mid, files, self._next_model)
         # bound slot receiver: _spawn queues the finished() signal onto the GUI
         # thread and keeps a reference until it fires (no GC race)
         self._spawn(task, self._on_prompt_sent)
         return mid
 
     def send(self) -> None:
-        if self.send_prompt(self.input.toPlainText()) is not None:
+        text = self.input.toPlainText()
+        if text.lstrip().startswith("/"):
+            # slash command (user request 2026-12-27): executed here, never
+            # sent to the server as a prompt
             self.input.clear()
+            self._run_command(text.strip())
+            return
+        if self.send_prompt(text) is not None:
+            self.input.clear()
+
+    def _run_command(self, line: str) -> None:
+        """ "/name args" dispatch: the name is looked up in the command
+        registry, the rest of the line rides along as the argument string."""
+        head, _, rest = line[1:].partition(" ")
+        handler = self._cmd_handlers.get(head.lower())
+        if handler is None:
+            self._status(f"неизвестная команда «/{head}» — /help для списка", error=True)
+            return
+        handler(rest)
+
+    # -- slash commands ---------------------------------------------------------
+    def _cmd_rename(self, args: str) -> None:
+        title = args.strip()
+        if not title or self._sid is None:
+            self._status("/rename: укажите заголовок: /rename <текст>", error=True)
+            return
+        try:
+            self._store.rename_session(self._sid, title)
+        except Exception as exc:
+            self._show_error(f"rename failed: {exc}")
+            return
+        # mirror the rename locally at once (the SSE session.renamed refresh
+        # follows and re-confirms it)
+        for i in range(self.combo.count()):
+            if self.combo.itemData(i) == self._sid:
+                self.combo.setItemText(i, title)
+                self.combo.setToolTip(title)
+                break
+        self._status(f"сессия переименована: {title}")
+
+    def _cmd_models(self, _args: str) -> None:
+        menu = self._models_menu()
+        pos = self.input.mapToGlobal(QPoint(0, 0))
+        menu.exec(pos - QPoint(0, menu.sizeHint().height()))
+
+    def _models_menu(self) -> QMenu:
+        """Popup picker for /models: choosing a model arms it for the next
+        prompt (api.prompt carries it; the widget keeps it until changed)."""
+        menu = QMenu(self.input)
+        menu.setAccessibleName("models-menu")
+        try:
+            models = self._store.list_models()
+        except Exception as exc:
+            self._show_error(f"models failed: {exc}")
+            return menu
+        for m in models:
+            pid = str(m.get("providerID") or "")
+            mid = str(m.get("id") or m.get("modelID") or "")
+            label = f"{pid}/{mid}" if pid and mid else (mid or pid or str(m))
+            data = f"{pid}/{mid}" if pid and mid else label
+            act = menu.addAction(label)
+            act.setData(data)
+            act.triggered.connect(lambda _checked=False, d=data: self._set_next_model(str(d)))
+        if not menu.actions():
+            menu.addAction("нет доступных моделей").setEnabled(False)
+        return menu
+
+    def _set_next_model(self, model: str) -> None:
+        self._next_model = model
+        self._status(f"модель следующего промта: {model}")
+
+    def _cmd_help(self, _args: str) -> None:
+        menu = self._help_menu()
+        pos = self.input.mapToGlobal(QPoint(0, 0))
+        menu.exec(pos - QPoint(0, menu.sizeHint().height()))
+
+    def _help_menu(self) -> QMenu:
+        menu = QMenu(self.input)
+        menu.setAccessibleName("help-menu")
+        for name in sorted(_COMMAND_HELP):
+            act = menu.addAction(f"/{name} — {_COMMAND_HELP[name]}")
+            act.triggered.connect(lambda _checked=False, n=name: self.input.setPlainText(f"/{n} "))
+        return menu
+
+    def _cmd_delete(self, _args: str) -> None:
+        if self._sid is None:
+            return
+        resp = QMessageBox.question(
+            self,
+            "Удалить сессию?",
+            "Сессия и её история будут удалены на сервере. Продолжить?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._store.delete_session(self._sid)
+        except Exception as exc:
+            self._show_error(f"delete failed: {exc}")
+            return
+        self.clear_session()
+
+    def _status(self, text: str, *, error: bool = False) -> None:
+        """One-line footer status: transient errors land here red, plain
+        confirmations here unstyled; the full text rides in the tooltip."""
+        self.status_label.setText(text)
+        self.status_label.setToolTip(text)
+        self.status_label.setProperty("error", error)
+        style = self.status_label.style()
+        style.unpolish(self.status_label)
+        style.polish(self.status_label)
 
     def input_text(self) -> str:
         """What the user has typed (pre-fill/inspect from the host app)."""
@@ -1509,9 +1716,4 @@ class OpenCodeChatWidget(QWidget):
         self.agentStateChanged.emit(state)
 
     def _show_error(self, message: str) -> None:
-        self.status_label.setText(message)
-        self.status_label.setToolTip(message)
-        self.status_label.setProperty("error", True)
-        style = self.status_label.style()
-        _ = style.unpolish(self.status_label)
-        _ = style.polish(self.status_label)
+        self._status(message, error=True)

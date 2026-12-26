@@ -6,6 +6,7 @@ permission bar, sticky scroll, background history loading."""
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fakes import FakeClient, ev, long_history
@@ -1423,3 +1424,79 @@ def test_older_page_for_switched_away_session_still_lands(qapp: QApplication) ->
     finally:
         rig.window.deleteLater()
         qapp.processEvents()
+
+
+# ------------------------------------------------------------ slash commands
+def test_slash_rename_renames_session(wrig: WRig) -> None:
+    """(user request 2026-12-27) "/rename <title>" renames via the store and
+    mirrors the new title in the combo; the text never becomes a prompt."""
+    wrig.open()
+    wrig.widget.input.setPlainText("/rename новое имя")
+    wrig.widget.send()
+    assert wrig.client.renames == [("ses_1", "новое имя")]
+    assert wrig.client.prompts == []
+    assert wrig.widget.input.toPlainText() == ""
+    texts = [wrig.widget.combo.itemText(i) for i in range(wrig.widget.combo.count())]
+    assert "новое имя" in texts
+
+
+def test_slash_unknown_command_never_reaches_server(wrig: WRig) -> None:
+    wrig.open()
+    wrig.widget.input.setPlainText("/nope")
+    wrig.widget.send()
+    assert "неизвестная команда" in wrig.widget.status_label.text()
+    assert wrig.client.prompts == []
+
+
+def test_slash_popup_opens_completes_and_closes(wrig: WRig) -> None:
+    """The leading "/" pops the command list; Enter/Tab completes, Esc
+    closes, and a space kills the popup (the rest is an argument)."""
+    wrig.open()
+    inp = wrig.widget.input
+    inp.setFocus()
+    inp.setPlainText("/r")
+    qapp = wrig.app
+    qapp.processEvents()
+    assert inp._cmd_popup.isVisible()
+    items = [inp._cmd_popup.item(i).text() for i in range(inp._cmd_popup.count())]
+    assert items == ["/rename"]
+    QTest.keyClick(inp, Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert inp.toPlainText() == "/rename "
+    assert not inp._cmd_popup.isVisible()
+    inp.setPlainText("/no")
+    qapp.processEvents()
+    assert not inp._cmd_popup.isVisible()  # no match: no popup
+    inp.setPlainText("/")
+    qapp.processEvents()
+    assert inp._cmd_popup.isVisible()  # bare slash: the whole list
+    QTest.keyClick(inp, Qt.Key.Key_Escape)
+    qapp.processEvents()
+    assert not inp._cmd_popup.isVisible()
+
+
+def test_slash_help_and_models_menus(wrig: WRig) -> None:
+    wrig.open()
+    w = wrig.widget
+    texts = [a.text() for a in w._help_menu().actions()]
+    assert any(t.startswith("/rename") for t in texts)
+    assert any(t.startswith("/models") for t in texts)
+    menu = w._models_menu()
+    acts = [a for a in menu.actions() if a.isEnabled()]
+    assert acts, "FakeClient carries one model"
+    acts[0].trigger()  # pick arms the model for the next prompt
+    assert w._next_model == "fake-model"
+
+
+def test_next_model_threads_into_prompt(wrig: WRig) -> None:
+    """The /models pick rides the next prompt as the model kwarg (api.prompt
+    carries it; unset stays out of the body)."""
+    wrig.open()
+    w = wrig.widget
+    captured: list[Any] = []
+    w._spawn = lambda task, handler: captured.append(task)  # type: ignore[method-assign]
+    w.send_prompt("hi")
+    assert captured[0]._model is None
+    w._set_next_model("p/m")
+    w.send_prompt("hi")
+    assert captured[1]._model == "p/m"
