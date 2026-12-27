@@ -1567,6 +1567,47 @@ def test_combo_tooltip_shows_session_folder(wrig: WRig) -> None:
     assert "/proj" in wrig.widget.combo.toolTip()
 
 
+def test_delete_open_session_hops_to_first_with_history(qapp: QApplication) -> None:
+    """User report 2026-12-27: host-style delete of the OPEN session must hop
+    to the first remaining one and actually load its history (background
+    fetch + a concurrent list refresh, like the 800ms debounce does)."""
+    rig = WRig(qapp)
+    try:
+        rig.open()  # ses_1, sync path
+        rig.client.delete_session("ses_1")  # server-side gone first...
+        rig.widget._store.delete_session("ses_1")  # ...then the host store call
+        rig.widget.set_session("ses_9")  # host hop: background by default
+        rig.widget._refresh_sessions(background=True)  # debounce fires mid-flight
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 40)
+        assert rig.widget.session_id == "ses_9"
+        assert rig.widget.combo.currentData() == "ses_9"
+    finally:
+        rig.window.deleteLater()
+        _ = qapp.processEvents()
+
+
+def test_delete_open_session_hop_to_loaded_keeps_history(qapp: QApplication) -> None:
+    """Same report, subtler variant: the hop target was ALREADY loaded earlier
+    (store cache hit -> load_session returns silently; the widget must nudge
+    the controller so the reset model gets refilled, not left empty)."""
+    rig = WRig(qapp)
+    try:
+        rig.open()  # ses_1
+        rig.widget.set_session("ses_9", background=False)  # visit -> cached
+        rig.wait(50)
+        rig.widget.set_session("ses_1", background=False)
+        rig.wait(50)
+        rig.client.delete_session("ses_1")
+        rig.widget._store.delete_session("ses_1")
+        rig.widget.set_session("ses_9")  # hop onto a _loaded session
+        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 40)
+        assert rig.widget.session_id == "ses_9"
+        assert rig.widget.combo.currentData() == "ses_9"
+    finally:
+        rig.window.deleteLater()
+        _ = qapp.processEvents()
+
+
 def test_dead_current_session_detaches_on_refresh(wrig: WRig) -> None:
     """User report 2026-12-27: a session deleted elsewhere (SSE/host) used to
     leave the combo parked on a fallback item with no cards loaded - the
