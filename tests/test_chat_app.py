@@ -269,7 +269,10 @@ def test_rename_cancelled_is_a_noop(qapp: QApplication, monkeypatch) -> None:
     assert client.renames == [] and item.text().startswith("nine")
 
 
-def test_delete_current_hops_to_the_next_row(qapp: QApplication, monkeypatch) -> None:
+def test_delete_current_detaches_combo_no_auto_hop(qapp: QApplication, monkeypatch) -> None:
+    """User requirement 2026-12-27: deleting the OPEN session must leave the
+    chat combo unselected (currentIndex -1) - no auto-hop to another row, and
+    the debounced list refresh must not re-select anything either."""
     win, client = _sidebar_window(qapp)
     assert _wait_until(qapp, lambda: win.chat.session_id == "ses_1"), "auto-open failed"
     monkeypatch.setattr(
@@ -282,7 +285,15 @@ def test_delete_current_hops_to_the_next_row(qapp: QApplication, monkeypatch) ->
     win._delete_session(item)
     assert client.deletions == ["ses_1"]
     assert win.sessions.count() == 1
-    assert win.chat.session_id == "ses_9", "chat must not stay on a dead session"
+    assert win.chat.session_id is None, "chat must detach from a deleted session"
+    assert win.chat.combo.currentIndex() == -1, "combo must stay unselected"
+    # the 800ms debounce refills the combo without ses_1 (count 2 -> 1); the
+    # selection must stay empty then too (current=None -> no sync, and the
+    # QComboBox first-item promotion is suppressed in _populate_combo)
+    assert _wait_until(qapp, lambda: win.chat.combo.count() == 1), "combo never refilled"
+    assert win.chat.combo.currentIndex() == -1
+    assert win.chat.combo.currentData() is None
+    assert win.windowTitle() == "OpenCode Qt — demo host"
 
 
 def test_delete_declined_changes_nothing(qapp: QApplication, monkeypatch) -> None:

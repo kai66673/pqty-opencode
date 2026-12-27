@@ -1342,6 +1342,11 @@ class OpenCodeChatWidget(QWidget):
                 self.clear_session()
                 return
             self._sync_combo(current)
+        else:
+            # QComboBox promotes the first item added to an empty combo; with
+            # no session open (detached after a host delete - user requirement
+            # 2026-12-27: «после удаления нет выбора») stay unselected
+            self.combo.setCurrentIndex(-1)
         self.combo.blockSignals(False)
 
     def _sync_combo(self, session_id: str | None) -> None:

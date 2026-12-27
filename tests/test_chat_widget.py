@@ -1567,42 +1567,22 @@ def test_combo_tooltip_shows_session_folder(wrig: WRig) -> None:
     assert "/proj" in wrig.widget.combo.toolTip()
 
 
-def test_delete_open_session_hops_to_first_with_history(qapp: QApplication) -> None:
-    """User report 2026-12-27: host-style delete of the OPEN session must hop
-    to the first remaining one and actually load its history (background
-    fetch + a concurrent list refresh, like the 800ms debounce does)."""
+def test_delete_open_session_leaves_combo_unselected(qapp: QApplication) -> None:
+    """User requirement 2026-12-27: the host deletes the OPEN session and
+    detaches (no auto-hop); the debounced list refresh must keep the combo
+    unselected (currentIndex -1) while still listing the remaining rows."""
     rig = WRig(qapp)
     try:
         rig.open()  # ses_1, sync path
-        rig.client.delete_session("ses_1")  # server-side gone first...
-        rig.widget._store.delete_session("ses_1")  # ...then the host store call
-        rig.widget.set_session("ses_9")  # host hop: background by default
-        rig.widget._refresh_sessions(background=True)  # debounce fires mid-flight
-        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 40)
-        assert rig.widget.session_id == "ses_9"
-        assert rig.widget.combo.currentData() == "ses_9"
-    finally:
-        rig.window.deleteLater()
-        _ = qapp.processEvents()
-
-
-def test_delete_open_session_hop_to_loaded_keeps_history(qapp: QApplication) -> None:
-    """Same report, subtler variant: the hop target was ALREADY loaded earlier
-    (store cache hit -> load_session returns silently; the widget must nudge
-    the controller so the reset model gets refilled, not left empty)."""
-    rig = WRig(qapp)
-    try:
-        rig.open()  # ses_1
-        rig.widget.set_session("ses_9", background=False)  # visit -> cached
-        rig.wait(50)
-        rig.widget.set_session("ses_1", background=False)
-        rig.wait(50)
-        rig.client.delete_session("ses_1")
-        rig.widget._store.delete_session("ses_1")
-        rig.widget.set_session("ses_9")  # hop onto a _loaded session
-        assert rig.wait_until(lambda: rig.widget.view.model().rowCount() == 40)
-        assert rig.widget.session_id == "ses_9"
-        assert rig.widget.combo.currentData() == "ses_9"
+        rig.client.delete_session("ses_1")  # server-side gone...
+        rig.widget._store.delete_session("ses_1")  # ...host store call drops state
+        rig.widget.clear_session()  # host contract: detach, no hop to ses_9
+        assert rig.widget.session_id is None
+        rig.widget._refresh_sessions(background=False)  # the debounce lands
+        assert rig.widget.combo.currentIndex() == -1
+        assert rig.widget.combo.count() == 1  # ses_9 still listed...
+        assert rig.widget.combo.currentData() is None  # ...but unselected
+        assert rig.widget.view.model().rowCount() == 0
     finally:
         rig.window.deleteLater()
         _ = qapp.processEvents()

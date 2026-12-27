@@ -399,23 +399,19 @@ class ChatDemoWindow(QMainWindow):
             return
         _ = self.sessions.takeItem(self.sessions.row(item))
         if logger.isEnabledFor(logging.DEBUG):
-            # [life-dbg] deletion chain: what the host deleted and where it
-            # hops next (None -> detach); pairs with the widget's [life-dbg]
-            nxt = self._first_visible_item() if self.chat.session_id == sid else None
+            # [life-dbg] deletion chain: what the host deleted and whether the
+            # chat was open on it (then: full detach); pairs with the widget's
+            # [life-dbg] lines on the refresh/drop side
             logger.debug(
-                "[life-dbg] delete %s (open=%s) hop-> %s",
+                "[life-dbg] delete %s (open=%s) -> detach",
                 sid,
                 self.chat.session_id == sid,
-                (nxt.data(Qt.ItemDataRole.UserRole) if nxt is not None else None),
             )
         if self.chat.session_id == sid:
-            # the chat must not point at a dead session: hop to the next
-            # (visible) row, or detach the widget when the list ran out
-            nxt = self._first_visible_item()
-            if nxt is not None:
-                self.chat.set_session(str(nxt.data(Qt.ItemDataRole.UserRole)))
-            else:
-                self.chat.clear_session()
+            # the chat must not point at a dead session - and must not hop to
+            # another row either (user requirement 2026-12-27): detach fully
+            # (session_id None, combo currentIndex -1, view/bars cleared)
+            self.chat.clear_session()
 
     # -- persisted UI state (B9) -----------------------------------------------------
     def _restore_ui_state(self) -> None:
