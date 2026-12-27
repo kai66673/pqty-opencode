@@ -460,6 +460,22 @@ def test_sticky_autoscroll_and_badge(wrig: WRig) -> None:
     assert not badge.isVisible()
 
 
+def test_jump_btn_shows_on_quiet_scroll_up(wrig: WRig) -> None:
+    """Regression (user report 2026-12-27): the button used to need a new-row
+    counter, so scrolling up in a quiet session (or after messages that landed
+    while pinned) left it hidden with the way down obviously there."""
+    wrig.open()
+    wrig.wait(100)
+    bar = wrig.bar
+    btn = wrig.widget.view._down_btn
+    assert not btn.isVisible(), "at the bottom on open: no button"
+    bar.setValue(0)
+    assert wrig.wait_until(lambda: btn.isVisible()), "quiet scroll-up must show it"
+    assert btn.text() == "\u2193"  # no counter: nothing new landed below
+    bar.setValue(bar.maximum())
+    assert wrig.wait_until(lambda: not btn.isVisible())
+
+
 def test_pressing_row_unpins(wrig: WRig) -> None:
     wrig.open()
     wrig.wait(100)

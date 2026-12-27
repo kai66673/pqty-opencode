@@ -273,10 +273,15 @@ class ChatListView(QListView):
         at_bottom = self._is_pinned()
         if at_bottom:
             self._set_pinned(True)
-        if at_bottom or self._new_below == 0:
+        # show whenever NOT at the bottom (user report 2026-12-27): the old
+        # gate also demanded _new_below > 0, so a quiet scroll-up - or a
+        # scroll-up after messages that landed while pinned - never showed the
+        # button although the way down was obviously there. The counter is
+        # only a suffix now
+        if at_bottom:
             self._down_btn.hide()
         else:
-            self._down_btn.setText(f"\u2193 {self._new_below}")
+            self._down_btn.setText(f"\u2193 {self._new_below}" if self._new_below else "\u2193")
             self._down_btn.adjustSize()
             vp = self.viewport()
             self._down_btn.move(
