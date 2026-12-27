@@ -20,6 +20,7 @@ thread.
 from __future__ import annotations
 
 import itertools
+import logging
 import os
 import time
 from collections.abc import Callable, Iterable
@@ -80,6 +81,8 @@ from .context import (
     file_attachment,
 )
 from .store import HISTORY_WINDOW, AgentState, OpenCodeSessionStore
+
+logger = logging.getLogger(__name__)
 
 
 def _fmt_tokens(n: int) -> str:
@@ -1144,6 +1147,10 @@ class OpenCodeChatWidget(QWidget):
             return
         reserved = self._store.begin_older_fetch(sid)
         if reserved is None:
+            if logger.isEnabledFor(logging.DEBUG):
+                # [older-dbg] the view wanted a page but the store refused
+                # (no cursor / not loaded / one already in flight)
+                logger.debug("[older-dbg] fetch refused for %s", sid)
             return
         cursor, limit = reserved
         self._spawn(_OlderTask(self._store.client, sid, cursor, limit), self._on_older)

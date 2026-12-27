@@ -33,6 +33,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import logging
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from enum import Enum
@@ -52,6 +53,8 @@ from .models import (
     stream_key,
 )
 from .sse import SSEWorker
+
+logger = logging.getLogger(__name__)
 
 #: Buffer limit for events that arrive during a history load (per session).
 BUFFER_LIMIT = 4000
@@ -501,6 +504,16 @@ class OpenCodeSessionStore(QObject):
         (REST only - the task must not touch store state), or ``None`` when
         there is nothing to fetch / one page is already in flight."""
         cursor = self._older.get(session_id)
+        if logger.isEnabledFor(logging.DEBUG):
+            # [older-dbg] reserve diagnostics (user report 2026-12-27: pages
+            # stop loading): which guard swallows the reservation
+            logger.debug(
+                "[older-dbg] reserve %s: cursor=%s loaded=%s busy=%s",
+                session_id,
+                bool(cursor),
+                session_id in self._loaded,
+                session_id in self._older_busy,
+            )
         if not cursor or session_id not in self._loaded or session_id in self._older_busy:
             return None
         self._older_busy.add(session_id)
@@ -522,6 +535,17 @@ class OpenCodeSessionStore(QObject):
         if session_id not in self._older_busy:
             return 0
         self._older_busy.discard(session_id)
+        if logger.isEnabledFor(logging.DEBUG):
+            # [older-dbg] page-apply diagnostics: error/stale/applied and the
+            # cursor the walk continues from (None = window reached the start)
+            logger.debug(
+                "[older-dbg] apply %s: err=%s page=%s cursor_cur=%s cursor_used=%s",
+                session_id,
+                error,
+                page is not None,
+                self._older.get(session_id),
+                cursor,
+            )
         if error is not None:
             self.storeError.emit(f"older history load failed for {session_id}: {error}")
             return 0

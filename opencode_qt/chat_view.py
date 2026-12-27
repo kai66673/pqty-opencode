@@ -234,6 +234,18 @@ class ChatListView(QListView):
         self._delegate.set_layout_budget(len(rows))
 
     def _on_rows_inserted(self, _parent: QModelIndex, first: int, last: int) -> None:
+        if logger.isEnabledFor(logging.DEBUG):
+            bar = self.verticalScrollBar()
+            # [older-dbg] splice diagnostics: head inserts are the older pages
+            logger.debug(
+                "[older-dbg] rowsInserted %d..%d val=%d max=%d pinned=%s below=%d",
+                first,
+                last,
+                bar.value(),
+                bar.maximum(),
+                self._pinned,
+                self._new_below,
+            )
         if self._anchor_ids:
             # rows exist but are not laid out yet: re-anchor once the view has
             # settled them (the 0ms debounce coalesces one restore per batch)
@@ -255,11 +267,24 @@ class ChatListView(QListView):
         # growth-driven stickiness: if the range grew while we were parked at
         # the (old) bottom, snap to the new bottom once layout settles
         bar = self.verticalScrollBar()
-        if (
+        snap = (
             maximum > self._bar_max
             and self._pinned
             and bar.value() >= self._bar_max - STICKY_SLACK_PX
-        ):
+        )
+        if logger.isEnabledFor(logging.DEBUG):
+            # [older-dbg] range/snap diagnostics: a snap fired while the
+            # reader was NOT at the old bottom is the "view jumps away on its
+            # own" shape (user report 2026-12-27)
+            logger.debug(
+                "[older-dbg] range max=%d barmax=%d val=%d pinned=%s snap=%s",
+                maximum,
+                self._bar_max,
+                bar.value(),
+                self._pinned,
+                snap,
+            )
+        if snap:
             QTimer.singleShot(0, self.scroll_to_bottom)
         self._bar_max = maximum
         self._update_badge()
@@ -312,9 +337,20 @@ class ChatListView(QListView):
         self._maybe_load_older()
 
     def _maybe_load_older(self) -> None:
+        bar = self.verticalScrollBar()
+        if logger.isEnabledFor(logging.DEBUG):
+            # [older-dbg] pagination diagnostics (user report 2026-12-27:
+            # "old pages stop loading"): the gate inputs on every scroll tick
+            logger.debug(
+                "[older-dbg] gate pending=%s val=%d max=%d arow=%d has_older=%s",
+                self._older_pending,
+                bar.value(),
+                bar.maximum(),
+                self._anchor_row(),
+                self._controller.has_older(),
+            )
         if self._older_pending:
             return
-        bar = self.verticalScrollBar()
         # the px zone is not the whole story: with a head card taller than
         # viewport + OLDER_PREFETCH_PX an upward key step ends exactly on its
         # bottom edge (QListView parks current there), leaving the bar above
