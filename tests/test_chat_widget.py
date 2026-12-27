@@ -1565,3 +1565,15 @@ def test_combo_tooltip_shows_session_folder(wrig: WRig) -> None:
     # the host loads the session list on init; the rig drives it by hand
     wrig.widget._refresh_sessions(background=False)
     assert "/proj" in wrig.widget.combo.toolTip()
+
+
+def test_dead_current_session_detaches_on_refresh(wrig: WRig) -> None:
+    """User report 2026-12-27: a session deleted elsewhere (SSE/host) used to
+    leave the combo parked on a fallback item with no cards loaded - the
+    refresh now detaches fully (currentIndex -1, state cleared)."""
+    wrig.open()
+    rig = wrig
+    rig.client.delete_session("ses_1")  # server-side gone, widget not told yet
+    wrig.widget._refresh_sessions(background=False)
+    assert wrig.widget.session_id is None
+    assert wrig.widget.combo.currentIndex() == -1

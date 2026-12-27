@@ -1315,6 +1315,14 @@ class OpenCodeChatWidget(QWidget):
             title = str(info.get("title") or sid)
             self.combo.addItem(title, sid)
         if current:
+            ids = {str(info.get("id") or "") for info in sessions}
+            if current not in ids:
+                # the opened session died elsewhere (SSE/host delete): detach
+                # fully (combo currentIndex -1, state cleared) instead of
+                # parking on the fallback item with no cards ever loaded
+                self.combo.blockSignals(False)
+                self.clear_session()
+                return
             self._sync_combo(current)
         self.combo.blockSignals(False)
 
