@@ -20,6 +20,7 @@ or via the installed console script ``opencode-chat``.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import time
@@ -62,6 +63,8 @@ from .store import OpenCodeSessionStore
 
 #: hard cap for the demo viewer - beyond this we refuse to slurp the file
 MAX_VIEWER_BYTES = 2 * 1024 * 1024
+
+logger = logging.getLogger(__name__)
 
 #: B9: the demo host persists its window/docks layout and the last opened
 #: session; single funnel so tests can redirect the whole storage per-test
@@ -395,6 +398,16 @@ class ChatDemoWindow(QMainWindow):
             self.statusBar().showMessage(f"удаление не удалось: {exc}", 6000)
             return
         _ = self.sessions.takeItem(self.sessions.row(item))
+        if logger.isEnabledFor(logging.DEBUG):
+            # [life-dbg] deletion chain: what the host deleted and where it
+            # hops next (None -> detach); pairs with the widget's [life-dbg]
+            nxt = self._first_visible_item() if self.chat.session_id == sid else None
+            logger.debug(
+                "[life-dbg] delete %s (open=%s) hop-> %s",
+                sid,
+                self.chat.session_id == sid,
+                (nxt.data(Qt.ItemDataRole.UserRole) if nxt is not None else None),
+            )
         if self.chat.session_id == sid:
             # the chat must not point at a dead session: hop to the next
             # (visible) row, or detach the widget when the list ran out

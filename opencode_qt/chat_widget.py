@@ -1121,6 +1121,10 @@ class OpenCodeChatWidget(QWidget):
         self, sid: str, messages: Any, permissions: Any, forms: Any, older: Any, error: Any
     ) -> None:
         if sid != self._sid:  # a newer switch won the race
+            if logger.isEnabledFor(logging.DEBUG):
+                # [life-dbg] history arrived for a session that is no longer
+                # open - without this line a lost hop looks like "empty view"
+                logger.debug("[life-dbg] history for %s dropped (current=%s)", sid, self._sid)
             return
         if error:
             self._show_error(str(error))
@@ -1327,6 +1331,13 @@ class OpenCodeChatWidget(QWidget):
                 # the opened session died elsewhere (SSE/host delete): detach
                 # fully (combo currentIndex -1, state cleared) instead of
                 # parking on the fallback item with no cards ever loaded
+                if logger.isEnabledFor(logging.DEBUG):
+                    # [life-dbg] refresh without the current sid -> detach
+                    logger.debug(
+                        "[life-dbg] detach: current %s missing from %d-item payload",
+                        current,
+                        len(sessions),
+                    )
                 self.combo.blockSignals(False)
                 self.clear_session()
                 return
