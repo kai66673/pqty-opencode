@@ -219,13 +219,17 @@ def _token_rects(doc: QTextDocument, pos: int, length: int) -> list[QRectF]:
             # offsets - it clamps itself to the line's range. Passing
             # off-the-line-start offsets makes every continuation line
             # collapse to x=0 (degenerate 1px rects, clicks miss).
+            # NOTE: cursorToX already reports positions ON the line's drawn
+            # offset (line.x() included), so adding line.x() here double-counted
+            # the indent - list items got their highlight wash shifted right of
+            # the ink by the hanging indent (user report 2026-12-27)
             x1 = _cursor_x(line, seg_start)
             x2 = _cursor_x(line, seg_end)
             if x2 < x1:  # trailing whitespace after the line's text range
-                x2 = line.x() + line.width()
+                x2 = x1 + 1.0
             out.append(
                 QRectF(
-                    block_rect.x() + line.x() + x1,
+                    block_rect.x() + x1,
                     block_rect.y() + line.y(),
                     max(1.0, x2 - x1),
                     float(line.height()),

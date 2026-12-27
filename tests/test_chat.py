@@ -3405,3 +3405,69 @@ def test_drag_from_first_char_includes_it(qapp: QApplication) -> None:
     qapp.processEvents()
     clip = QApplication.clipboard().text()
     assert clip.startswith(SELECT_LONG[0]), f"first char lost: {clip!r}"
+
+
+def test_selection_wash_aligns_with_ink_on_indented_list_lines(qapp: QApplication) -> None:
+    """Pixel-level guard (user report 2026-12-27): the highlight wash used to
+    double-count the line indent on list blocks (cursorToX already reports
+    positions on the line's drawn offset), shifting every band right of the
+    ink. Render the doc headless and compare band left edges against glyph ink."""
+    from PySide6.QtGui import QImage, QPainter
+
+    from opencode_qt.chat_delegate import _token_rects
+
+    md = (
+        "- вложенный пункт из длинного текста, который гарантированно переносится "
+        "на вторую строку здесь и дальше,\n"
+        "  - подпункт второго уровня ещё длиннее, чтобы он тоже перенёсся.\n"
+    )
+    rig = Rig(
+        qapp,
+        history=[
+            {
+                "id": "m1",
+                "type": "assistant",
+                "content": [{"type": "text", "text": md}],
+                "time": {"created": 10},
+            }
+        ],
+    )
+    opt = rig.option_for(0)
+    lay = rig.view.delegate.layout_for(rig.model.index(0), opt)
+    assert lay is not None and lay.entries
+    doc = lay.entries[0].doc
+    assert doc is not None
+    doc.setTextWidth(860)  # wrap like the card column so lines match the wash rects
+    img = QImage(900, 700, QImage.Format.Format_RGB32)
+    # black backdrop: the rig's palette may be dark (white ink), light unknown
+    img.fill(Qt.GlobalColor.black)
+    painter = QPainter(img)
+    doc.drawContents(painter)
+    painter.end()
+    checked = 0
+    block = doc.firstBlock()
+    while block.isValid():
+        layout = block.layout()
+        br = doc.documentLayout().blockBoundingRect(block)
+        if layout is not None and layout.lineCount():  # pyright: ignore[reportUnnecessaryComparison] - stubs lie
+            rects = _token_rects(doc, block.position(), block.length() - 1)
+            for i in range(layout.lineCount()):
+                ln = layout.lineAt(i)
+                if not ln.isValid() or ln.textLength() == 0:
+                    continue
+                y = int(br.y() + ln.y() + ln.height() / 2)
+                band = next((r for r in rects if abs(r.y() - (br.y() + ln.y())) < 2), None)
+                assert band is not None, f"line {i} has no wash rect"
+                ink = next(
+                    (
+                        x
+                        for x in range(int(ln.x()), img.width())
+                        if img.pixelColor(x, y).lightness() > 128
+                    ),
+                    None,
+                )
+                assert ink is not None, f"line {i} has no ink"
+                assert abs(band.x() - ink) <= 3, f"line {i}: band {band.x():.0f} vs ink {ink}"
+                checked += 1
+        block = block.next()
+    assert checked >= 2, "need wrapped list lines for the indent to show up"
