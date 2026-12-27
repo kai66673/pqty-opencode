@@ -143,6 +143,8 @@ class FakeClient:
                 {
                     "id": "ses_1",
                     "title": "one",
+                    # server sends the working folder per session (location)
+                    "location": {"directory": "/proj"},
                     "time": {"created": _now_ms - 7_200_000, "updated": _now_ms - 3_600_000},
                 },
                 {

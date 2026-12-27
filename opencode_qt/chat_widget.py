@@ -115,7 +115,7 @@ _NARROW_FOOTER_PX = 280
 _COMMAND_HELP = {
     "rename": "переименовать сессию: /rename <заголовок>",
     "models": "список моделей — выбор ставит модель следующего промта",
-    "new": "новая сессия",
+    "new": "новая сессия; аргумент — рабочая папка",
     "stop": "прервать ответ агента",
     "delete": "удалить текущую сессию (нужно подтверждение)",
     "help": "этот список команд",
@@ -879,7 +879,7 @@ class OpenCodeChatWidget(QWidget):
         self.new_btn = QPushButton("+", self)
         self.new_btn.setAccessibleName("new-session")
         self.new_btn.setToolTip("Новая сессия")
-        self.new_btn.clicked.connect(self.new_session)
+        self.new_btn.clicked.connect(self._open_dir_menu)
         self.stop_btn = QPushButton("■", self)
         self.stop_btn.setAccessibleName("abort")
         self.stop_btn.setToolTip("Прервать ответ агента")
@@ -992,12 +992,14 @@ class OpenCodeChatWidget(QWidget):
         self.input.abortRequested.connect(self.abort)
         _ = self.input.filesDropped.connect(self.attach_files)  # C23 drag & drop
         _ = self.input.textChanged.connect(lambda: self._chips_timer.start())
+        # last picked working folder for new sessions (dialog default + menu)
+        self._last_dir: str | None = None
         # slash commands (user request 2026-12-27): registry; the popup
         # lives in ChatInput (QCompleter does not attach to QPlainTextEdit)
         self._cmd_handlers: dict[str, Callable[[str], None]] = {
             "rename": self._cmd_rename,
             "models": self._cmd_models,
-            "new": lambda _args: self.new_session(),
+            "new": self._cmd_new,
             "stop": lambda _args: self.abort(),
             "delete": self._cmd_delete,
             "help": self._cmd_help,
@@ -1325,12 +1327,12 @@ class OpenCodeChatWidget(QWidget):
         for i in range(self.combo.count()):
             if self.combo.itemData(i) == session_id:
                 self.combo.setCurrentIndex(i)
-                self.combo.setToolTip(self.combo.itemText(i))
+                self._update_dir_tooltip()
                 return
         self.combo.blockSignals(True)
         self.combo.addItem(session_id, session_id)
         self.combo.setCurrentIndex(self.combo.count() - 1)
-        self.combo.setToolTip(session_id)
+        self._update_dir_tooltip()
         self.combo.blockSignals(False)
 
     def _on_combo_pick(self, index: int) -> None:
@@ -1339,14 +1341,78 @@ class OpenCodeChatWidget(QWidget):
             self.set_session(sid)
 
     def new_session(self) -> None:
+        self._create_session(None)
+
+    # -- optional working-folder attribute (user request 2026-12-27) -------------
+    def _create_session(self, directory: str | None) -> None:
         try:
-            info = self._store.create_session(title="chat widget")
+            info = self._store.create_session(title="chat widget", directory=directory)
         except Exception as exc:
             self._show_error(f"create failed: {exc}")
             return
         sid = str(info.get("id") or "")
-        if sid:
-            self.set_session(sid)
+        if not sid:
+            return
+        if directory:
+            self._last_dir = directory
+        self.set_session(sid)  # rebuild clears the status line: confirm after it
+        if directory:
+            self._status(f"сессия создана в {directory}")
+
+    def _recent_directories(self) -> list[str]:
+        seen: list[str] = []
+        for d in [self._last_dir, *self._store.known_directories()]:
+            if d and d not in seen:
+                seen.append(d)
+        return seen[:5]
+
+    def _dir_menu(self) -> QMenu:
+        """Folder picker popup for new sessions: recent/known directories,
+        the store default, and a full browse. Existing sessions keep their
+        folder - PATCH has no location verb, so it is creation-time only."""
+        menu = QMenu(self)
+        menu.setAccessibleName("dir-menu")
+        for d in self._recent_directories():
+            act = menu.addAction(d)
+            act.triggered.connect(lambda _checked=False, dd=d: self._create_session(dd))
+        base = self._store.directory
+        if base and base not in self._recent_directories():
+            act = menu.addAction(f"по умолчанию: {base}")
+            act.triggered.connect(lambda _checked=False: self._create_session(base))
+        pick = menu.addAction("выбрать другую папку…")
+        pick.triggered.connect(self._pick_dir_then_create)
+        return menu
+
+    def _open_dir_menu(self) -> None:
+        menu = self._dir_menu()
+        pos = self.new_btn.mapToGlobal(QPoint(0, self.new_btn.height()))
+        menu.exec(pos)
+
+    def _pick_dir_then_create(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Рабочая папка сессии", self._last_dir or "")
+        if d:
+            self._create_session(d)
+
+    def _cmd_new(self, args: str) -> None:
+        path = args.strip()
+        if not path:
+            self._open_dir_menu()
+            return
+        if not os.path.isdir(path):
+            self._status(f"нет такой папки: {path}", error=True)
+            return
+        self._create_session(path)
+
+    def _update_dir_tooltip(self) -> None:
+        """Combo tooltip: session title + its working folder (the folder is a
+        server-side attribute fixed at creation, display-only afterwards)."""
+        idx = self.combo.currentIndex()
+        if idx < 0:
+            return
+        title = self.combo.itemText(idx)
+        sid = self.combo.itemData(idx)
+        d = self._store.session_directory(str(sid)) if isinstance(sid, str) else None
+        self.combo.setToolTip(f"{title} — {d}" if d else title)
 
     # -- host context (Этап 5.2) --------------------------------------------------
     def set_context_provider(
@@ -1607,7 +1673,7 @@ class OpenCodeChatWidget(QWidget):
         for i in range(self.combo.count()):
             if self.combo.itemData(i) == self._sid:
                 self.combo.setItemText(i, title)
-                self.combo.setToolTip(title)
+                self._update_dir_tooltip()
                 break
         self._status(f"сессия переименована: {title}")
 

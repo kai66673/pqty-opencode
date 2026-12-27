@@ -345,6 +345,16 @@ class OpenCodeSessionStore(QObject):
         """Seed the session cache from an out-of-band fetch (no signal, no REST)."""
         self._session_cache = list(sessions)
 
+    def known_directories(self) -> list[str]:
+        """Unique working directories seen in the cached session list - the
+        recent-folders source for the new-session folder picker."""
+        out: list[str] = []
+        for info in self._session_cache or []:
+            d = (info.get("location") or {}).get("directory")
+            if isinstance(d, str) and d and d not in out:
+                out.append(d)
+        return out
+
     def session_directory(self, session_id: str) -> str | None:
         """Server-side working directory of a session (from the cached list)."""
         for info in self._session_cache or []:

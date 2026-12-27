@@ -127,7 +127,11 @@ def test_combo_switch_and_new_session(wrig: WRig) -> None:
     wrig.widget.combo.setCurrentIndex(1)
     wrig.widget._on_combo_pick(1)
     assert wrig.widget.session_id == "ses_9"
-    wrig.widget.new_btn.click()
+    # «+» opens the folder picker menu now; tests drive its actions directly
+    # (clicking it runs a modal loop, which offscreen pytest cannot settle)
+    acts = wrig.widget._dir_menu().actions()
+    assert "/proj" in acts[0].text()  # recent dir or the store default
+    acts[0].trigger()
     assert wrig.widget.session_id == "ses_new1"
     assert wrig.client.created  # create_session was called
 
@@ -1522,3 +1526,42 @@ def test_models_pick_never_rides_the_prompt(wrig: WRig) -> None:
     assert wrig.client.model_sets  # the switch fired at pick time
     task = captured[0]
     assert not hasattr(task, "_model"), "no per-prompt model plumbing left"
+
+
+# --------------------------------------------- optional working-folder attribute
+def test_new_command_with_path_creates_in_dir(wrig: WRig) -> None:
+    """`/new <path>` carries the folder into POST /api/session (location)."""
+    import os
+
+    wrig.open()
+    cwd = os.getcwd()
+    wrig.widget.input.setPlainText(f"/new {cwd}")
+    wrig.widget.send()
+    assert any(kw.get("directory") == cwd for kw in wrig.client.created)
+    assert cwd in wrig.widget.status_label.text()
+
+
+def test_new_command_bad_dir_errors_without_creating(wrig: WRig) -> None:
+    before = len(wrig.client.created)
+    wrig.open()
+    wrig.widget.input.setPlainText("/new /definitely-not-here")
+    wrig.widget.send()
+    assert "нет такой папки" in wrig.widget.status_label.text()
+    assert len(wrig.client.created) == before
+
+
+def test_dir_menu_lists_recent_known_and_default(wrig: WRig) -> None:
+    wrig.open()
+    w = wrig.widget
+    w._last_dir = "/somewhere"
+    texts = [a.text() for a in w._dir_menu().actions()]
+    assert texts[0] == "/somewhere"  # last pick first
+    assert "по умолчанию: /proj" in texts  # store directory
+    assert texts[-1] == "выбрать другую папку…"
+
+
+def test_combo_tooltip_shows_session_folder(wrig: WRig) -> None:
+    wrig.open()
+    # the host loads the session list on init; the rig drives it by hand
+    wrig.widget._refresh_sessions(background=False)
+    assert "/proj" in wrig.widget.combo.toolTip()
