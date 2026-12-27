@@ -3376,3 +3376,32 @@ def test_click_in_body_clears_and_never_copies(qapp: QApplication) -> None:
     qapp.processEvents()
     assert QApplication.clipboard().text() == "SENTINEL"
     assert rig.view.delegate._sel is None
+
+
+def test_drag_from_first_char_includes_it(qapp: QApplication) -> None:
+    """Regression (user report 2026-12-27): the anchor search used to land on
+    the right boundary of the pressed cell, so a press on character k always
+    anchored at k+1 - the first character of a line could never enter the
+    selection. Now the press anchors to the nearer boundary."""
+    from opencode_qt.chat_delegate import _token_rects
+
+    rig = Rig(
+        qapp,
+        history=[{"id": "msg_l1", "type": "user", "text": SELECT_LONG, "time": {"created": 10}}],
+    )
+    opt = rig.option_for(0)
+    lay = rig.view.delegate.layout_for(rig.model.index(0), opt)
+    assert lay is not None and lay.entries
+    entry = lay.entries[0]
+    doc = entry.doc
+    br = entry.body_rect
+    assert doc is not None and br is not None
+    r0 = _token_rects(doc, 0, len(SELECT_LONG))[0]
+    p0 = opt.rect.topLeft() + br.topLeft() + r0.topLeft().toPoint() + QPoint(1, 1)
+    vp = rig.view.viewport()
+    _send(vp, p0, QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+    _send(vp, p0 + QPoint(60, 0), QEvent.Type.MouseMove, Qt.MouseButton.LeftButton)
+    _send(vp, p0 + QPoint(60, 0), QEvent.Type.MouseButtonRelease, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    clip = QApplication.clipboard().text()
+    assert clip.startswith(SELECT_LONG[0]), f"first char lost: {clip!r}"

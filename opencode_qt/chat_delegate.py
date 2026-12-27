@@ -269,7 +269,21 @@ def _doc_pos(doc: QTextDocument, pt: QPointF) -> int:
                     lo_i = mid + 1
                 else:
                     hi_i = mid
-            return base + max(start_rel, min(end_rel, lo_i))
+            # nearest boundary, not the right one: a press inside character k's
+            # cell anchors to k or k+1 by which half was hit (native feel). The
+            # strict-inequality search alone always returned k+1 - the first
+            # character of a line could never enter a selection (user report
+            # 2026-12-27)
+            right = max(start_rel, min(end_rel, lo_i))
+            left = max(start_rel, right - 1)
+            # distances from the point to each boundary (the point lies at or
+            # right of `left` by construction of the search above)
+            near = (
+                left
+                if local_x - _cursor_x(line, left) <= _cursor_x(line, right) - local_x
+                else right
+            )
+            return base + near
         block = block.next()
     return max(0, doc.characterCount() - 1)
 
